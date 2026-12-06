@@ -30,6 +30,8 @@ void idevice_set_debug_level(int level);
 /* 注意：usbmuxd_set_debug_level 该二进制包不导出（build19/20 两次链接实测），
  * weak_import 亦不被链接器放行 → 一律不引用，只用 idevice 级调试。 */
 int lockdownd_client_new_with_handshake(idevice_t device, lockdownd_client_t *client, const char *label);
+int lockdownd_client_new(idevice_t device, lockdownd_client_t *client, const char *label);
+int lockdownd_start_session(lockdownd_client_t client, const char *system_buid, char **session_id, unsigned char *enable_ssl);
 void lockdownd_client_free(lockdownd_client_t client);
 int lockdownd_start_service(lockdownd_client_t client, const char *identifier, lockdownd_service_descriptor_t *service);
 void lockdownd_service_descriptor_free(lockdownd_service_descriptor_t service);
@@ -104,12 +106,35 @@ static int send_all(mobilebackup2_client_t mb2, const char *data, uint32_t len) 
     return (err == 0 && sent == len) ? 0 : -1;
 }
 
-/* 打开设备连接 + lockdown 握手 */
+/* 打开设备连接 + lockdown 握手
+ * v0.2.1：真机实测 ValidatePair（5008 字节大包）会被设备 RST（局域网/隧道都一样），
+ * 而 QueryType + StartSession 正常。故不再用 lockdownd_client_new_with_handshake，
+ * 改为 lockdownd_client_new + lockdownd_start_session，跳过 ValidatePair。
+ * 附带好处：绕开该库握手失败路径上的 free 野指针缺陷（此前闪退的根因）。 */
+static char g_system_buid[128];
+
+void pallas_set_system_buid(const char *buid) {
+    if (!buid) { g_system_buid[0] = '\0'; return; }
+    strncpy(g_system_buid, buid, sizeof(g_system_buid) - 1);
+    g_system_buid[sizeof(g_system_buid) - 1] = '\0';
+}
+
 static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld) {
     int err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
     if (err != 0 || !*dev) { logmsg(1, "idevice_new: %d（隧道/假usbmuxd未就位？）", err); return -1; }
-    err = lockdownd_client_new_with_handshake(*dev, ld, "Pallas");
-    if (err != 0 || !*ld) { logmsg(1, "lockdown 握手: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
+    err = lockdownd_client_new(*dev, ld, "Pallas");
+    if (err != 0 || !*ld) { logmsg(1, "lockdown 建连: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
+    char *session_id = NULL;
+    unsigned char ssl = 0;
+    err = lockdownd_start_session(*ld, g_system_buid[0] ? g_system_buid : NULL, &session_id, &ssl);
+    if (session_id) free(session_id);
+    if (err != 0) {
+        logmsg(1, "StartSession: %d（配对记录是否仍被本机信任？）", err);
+        lockdownd_client_free(*ld); *ld = NULL;
+        idevice_free(*dev); *dev = NULL;
+        return -1;
+    }
+    logmsg(0, "StartSession 成功（跳过 ValidatePair，SSL=%d）", (int)ssl);
     return 0;
 }
 

@@ -21,6 +21,9 @@ int pallas_lockdown_value(const char *udid, const char *key, char **out);
 /// reboot != 0 时恢复后设备自动重启。返回 0 成功。
 int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb, void *ctx);
 
+/// v0.2.1：设置配对记录里的 SystemBUID（StartSession 用），跳过 ValidatePair 的前提。
+void pallas_set_system_buid(const char *buid);
+
 /// v0.1.7：开 libimobiledevice 调试（stderr → pallas.log）；返回 1 表示已调用。
 /// 注意：usbmuxd_set_debug_level 不在该二进制包导出符号内，故不再引用。
 int pallas_enable_debug(void);

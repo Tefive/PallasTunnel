@@ -27,6 +27,15 @@ public enum PallasBridge {
     /// v0.1.7：开启 libimobiledevice/libusbmuxd 调试输出（stderr → pallas.log）。
     public static func enableDebug() -> Int32 { pallas_enable_debug() }
 
+    /// v0.2.1：把配对记录里的 SystemBUID 交给 C 桥（StartSession 用，跳过 ValidatePair）。
+    public static func setSystemBUID(_ buid: String?) {
+        if let buid = buid {
+            buid.withCString { pallas_set_system_buid($0) }
+        } else {
+            pallas_set_system_buid(nil)
+        }
+    }
+
     /// 取 lockdown 值（Manifest.plist 的 Lockdown 字典用）。
     public static func lockdownValue(udid: String, key: String) -> String? {
         var out: UnsafeMutablePointer<CChar>? = nil

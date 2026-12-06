@@ -88,11 +88,13 @@ final class TunnelProbe {
 
     // MARK: - 工具
 
-    static func pairingUDID() -> String? {
+    static func pairingUDID() -> String? { pairingValue("UDID") }
+
+    static func pairingValue(_ key: String) -> String? {
         guard let data = FileManager.default.contents(atPath: TunnelProbe.shared.pairingPath),
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
         else { return nil }
-        return plist["UDID"] as? String
+        return plist[key] as? String
     }
 
     static func sysctlString(_ name: String) -> String {
@@ -283,6 +285,9 @@ final class TunnelProbe {
                 // v0.1.7：调试开关改由 CPallas 真调用（dlsym 因 dead-strip 取不到符号）
                 #if canImport(PallasCore)
                 lg("C 库调试开关：\(PallasBridge.enableDebug() == 1 ? "idevice 调试已开" : "失败")", false)
+                // v0.2.1：StartSession 需要 SystemBUID（跳过 ValidatePair 后由我们自己起会话）
+                PallasBridge.setSystemBUID(Self.pairingValue("SystemBUID"))
+                lg("SystemBUID：\(Self.pairingValue("SystemBUID") == nil ? "缺失" : "已装载")", false)
                 #endif
                 lg("lockdown 直探 本机127.0.0.1: \(Self.lockdownQueryType(ip: "127.0.0.1"))", false)
                 lg("lockdown 直探 隧道10.7.0.1: \(Self.lockdownQueryType(ip: "10.7.0.1"))", false)
