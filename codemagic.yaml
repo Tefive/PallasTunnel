@@ -30,6 +30,21 @@ workflows:
           open(p, "w").write(s.replace(old, new, 1))
           print("patched syncFetchUDID OK")
           PY
+      - name: 补丁 minimuxer：ListDevices 空表兜底为隧道对端 10.7.0.1
+        script: |
+          python3 - <<'PY'
+          p = "vendor/minimuxer/Sources/Services/UsbmuxdProxyServer.swift"
+          s = open(p).read()
+          old = ("                guard let tunnelIfaceIp = currentDeviceIp else {\n"
+                 "                    return [\"DeviceList\": []]\n"
+                 "                }")
+          new = ("                // Pallas: currentDeviceIp 只在对端接入那一刻写入，网络抖动后会被清空，\n"
+                 "                // 清空后 ListDevices 回空表会让 libimobiledevice 直接报 -3（no device）。\n"
+                 "                let tunnelIfaceIp = currentDeviceIp ?? \"10.7.0.1\"\n")
+          assert old in s, "ListDevices anchor not found"
+          open(p, "w").write(s.replace(old, new, 1))
+          print("patched ListDevices OK")
+          PY
       - name: 生成工程
         script: xcodegen generate
       - name: 编译

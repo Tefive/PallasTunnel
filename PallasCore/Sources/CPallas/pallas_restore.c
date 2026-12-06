@@ -120,7 +120,14 @@ void pallas_set_system_buid(const char *buid) {
 }
 
 static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld) {
-    int err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
+    /* -3 = 设备列表里没设备：假 usbmuxd 刚刚就位/正在刷新时会短暂发生，重试几次即可 */
+    int err = -3;
+    for (int i = 0; i < 8; i++) {
+        err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
+        if (err == 0 && *dev) break;
+        logmsg(1, "idevice_new 第 %d 次: %d（-3=列表暂无设备，重试）", i + 1, err);
+        usleep(400 * 1000);
+    }
     if (err != 0 || !*dev) { logmsg(1, "idevice_new: %d（隧道/假usbmuxd未就位？）", err); return -1; }
     err = lockdownd_client_new(*dev, ld, "Pallas");
     if (err != 0 || !*ld) { logmsg(1, "lockdown 建连: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
