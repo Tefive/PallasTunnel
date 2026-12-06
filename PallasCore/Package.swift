@@ -16,7 +16,7 @@ let package = Package(
         .target(
             name: "CPallas",
             dependencies: [
-                .product(name: "LibimobiledeviceGateway", package: "MinimuxerGateway")
+                .product(name: "LibimobiledeviceGateway", package: "DeviceGateway")
             ],
             path: "Sources/CPallas",
             publicHeadersPath: "include"
