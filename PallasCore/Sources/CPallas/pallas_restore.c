@@ -15,6 +15,7 @@
 #include <sys/statvfs.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netdb.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 
@@ -142,6 +143,33 @@ static void dump_mux_devices(void) {
     sa.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) { logmsg(1, "直查 usbmuxd：地址解析失败 %s", host); close(s); return; }
     if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) { logmsg(1, "直查 usbmuxd：connect %s:%d errno=%d", host, port, errno); close(s); return; }
+    logmsg(0, "直查 usbmuxd：connect 成功（inet_pton 路径）");
+
+    /* v0.2.7：库内部用的是 getaddrinfo 解析路径，这里照样测一遍，确认沙箱是否只放行其中一种 */
+    {
+        struct addrinfo hints, *res2 = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        char portstr[16];
+        snprintf(portstr, sizeof(portstr), "%d", port);
+        int gai = getaddrinfo(host, portstr, &hints, &res2);
+        if (gai != 0 || !res2) {
+            logmsg(1, "getaddrinfo 测试：失败 gai=%d", gai);
+        } else {
+            int s2 = socket(res2->ai_family, res2->ai_socktype, res2->ai_protocol);
+            int rc2 = -1, e2 = 0;
+            if (s2 >= 0) {
+                rc2 = connect(s2, res2->ai_addr, res2->ai_addrlen);
+                e2 = errno;
+                close(s2);
+            } else {
+                e2 = errno;
+            }
+            logmsg(0, "getaddrinfo 测试：family=%d rc=%d errno=%d", res2->ai_family, rc2, e2);
+            freeaddrinfo(res2);
+        }
+    }
 
     const char *xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"

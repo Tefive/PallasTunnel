@@ -73,13 +73,25 @@ final class PallasMux {
     // MARK: - 连接处理
 
     private func accept(_ conn: NWConnection) {
+        NSLog("[PallasMux] accept: 有连接进来")
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready: NSLog("[PallasMux] conn ready")
+            case .failed(let e): NSLog("[PallasMux] conn failed: \(e)")
+            case .waiting(let e): NSLog("[PallasMux] conn waiting: \(e)")
+            case .cancelled: NSLog("[PallasMux] conn cancelled")
+            default: break
+            }
+        }
         conn.start(queue: queue)
         readHeader(conn)
     }
 
     private func readHeader(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, _, _ in
-            guard let self = self, let d = data, d.count == 4 else { conn.cancel(); return }
+        conn.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, _, err in
+            guard let self = self else { return }
+            if let err = err { NSLog("[PallasMux] readHeader error: \(err)"); conn.cancel(); return }
+            guard let d = data, d.count == 4 else { NSLog("[PallasMux] readHeader 收到 \(data?.count ?? -1) 字节后断开"); conn.cancel(); return }
             let total = Int(d.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
             guard total >= 16, total < (1 << 20) else { conn.cancel(); return }
             let bodyLen = total - 4
