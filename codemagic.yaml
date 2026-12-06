@@ -28,11 +28,15 @@ workflows:
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build.log
           test -f build/Build/Products/Release-iphoneos/PallasTunnel.app/PallasTunnel
-      - name: 打包 IPA
+      - name: 打包 IPA（文件名带版本号+提交号，便于区分）
         script: |
+          VER=$(sed -n 's/.*MARKETING_VERSION: "\(.*\)"/\1/p' project.yml | head -1)
+          BLD=$(sed -n 's/.*CURRENT_PROJECT_VERSION: "\(.*\)"/\1/p' project.yml | head -1)
+          SHORT=${CM_COMMIT:0:7}
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/PallasTunnel.app Payload/
-          zip -qr PallasTunnel.ipa Payload
+          zip -qr "PallasTunnel-v${VER}-b${BLD}-${SHORT}.ipa" Payload
+          ls -l PallasTunnel-v*.ipa
     artifacts:
-      - PallasTunnel.ipa
+      - PallasTunnel-v*.ipa
       - build.log
