@@ -28,6 +28,9 @@ void pallas_set_system_buid(const char *buid);
 /// 注意：usbmuxd_set_debug_level 不在该二进制包导出符号内，故不再引用。
 int pallas_enable_debug(void);
 
+/// v0.3.0：安装崩溃信号处理器，崩溃时把调用栈写进 pallas.log。
+void pallas_install_crash_handler(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -27,6 +27,9 @@ public enum PallasBridge {
     /// v0.1.7：开启 libimobiledevice/libusbmuxd 调试输出（stderr → pallas.log）。
     public static func enableDebug() -> Int32 { pallas_enable_debug() }
 
+    /// v0.3.0：崩溃时把调用栈写进日志（信号处理器在 C 侧安装）。
+    public static func installCrashHandler() { pallas_install_crash_handler() }
+
     /// v0.2.1：把配对记录里的 SystemBUID 交给 C 桥（StartSession 用，跳过 ValidatePair）。
     public static func setSystemBUID(_ buid: String?) {
         if let buid = buid {

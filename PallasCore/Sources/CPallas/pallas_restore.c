@@ -286,8 +286,10 @@ static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld)
     logmsg(0, "StartSession 使用 HostID=%s", host_id ? host_id : "(空)");
     char *session_id = NULL;
     int ssl = 0;
+    logmsg(0, "调用 lockdownd_start_session（host_id=%s）", host_id ? host_id : "");
     err = lockdownd_start_session(*ld, host_id ? host_id : "", &session_id, &ssl);
     if (host_id) free(host_id);
+    logmsg(0, "lockdownd_start_session 返回 %d (0x%08X)，ssl=%d", err, (unsigned)err, ssl);
     if (session_id) free(session_id);
     if (err != 0) {
         logmsg(1, "StartSession: %d（配对记录是否仍被本机信任？）", err);

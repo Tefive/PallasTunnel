@@ -21,6 +21,12 @@ struct PallasTunnelApp: App {
         PallasMux.shared.startEarly()
         print("[Pallas] usbmuxd 固定为 \(PallasMux.socketAddress)（应用启动即监听）")
 
+        // v0.3.0：崩溃时把调用栈直接写进本日志（库内部崩溃也能定位到函数）
+        #if canImport(PallasCore)
+        PallasBridge.installCrashHandler()
+        print("[Pallas] 崩溃栈捕获已安装")
+        #endif
+
         // v0.2.9：重装会把 Documents 里的配对文件一起清掉（容器 UUID 变了）。
         // ① 若构建时注入了配对文件（包内 Resources），先自动搬到 Documents；
         // ② 再扫一遍 Documents，把任何 *.mobiledevicepairing 认领成标准名。
