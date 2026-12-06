@@ -16,6 +16,7 @@ workflows:
         script: xcodegen generate
       - name: 编译
         script: |
+          set -o pipefail
           xcodebuild \
             -project PallasTunnel.xcodeproj \
             -scheme PallasTunnel \
@@ -26,7 +27,7 @@ workflows:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build.log
-          test -d build/Build/Products/Release-iphoneos/PallasTunnel.app
+          test -f build/Build/Products/Release-iphoneos/PallasTunnel.app/PallasTunnel
       - name: 打包 IPA
         script: |
           mkdir -p Payload
