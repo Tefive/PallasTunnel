@@ -202,9 +202,9 @@ final class TunnelProbe {
         return "收到意外数据 \(b)"
     }
 
-    /// v0.1.6：纯 BSD socket 直连 10.7.0.1:62078 发 lockdown QueryType，
-    /// 不经过 libimobiledevice/假 usbmuxd，验证回环隧道能否承载真实 lockdown 数据交换。
-    static func lockdownQueryType() -> String {
+    /// v0.1.6：纯 BSD socket 发 lockdown QueryType，不经过 libimobiledevice/假 usbmuxd。
+    /// v0.2.0：ip 参数化——同时探隧道对端与设备本机回环，决定握手走哪个地址。
+    static func lockdownQueryType(ip: String = "10.7.0.1") -> String {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return "socket 失败" }
         defer { close(fd) }
@@ -214,7 +214,7 @@ final class TunnelProbe {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = UInt16(62078).bigEndian
-        addr.sin_addr.s_addr = inet_addr("10.7.0.1")
+        addr.sin_addr.s_addr = inet_addr(ip)
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -236,9 +236,17 @@ final class TunnelProbe {
         guard recv(fd, &rb, n, MSG_WAITALL) == n else { return "recv 体失败 errno=\(errno)" }
         let text = String(decoding: rb, as: UTF8.self)
         if let r = text.range(of: "<string>"), let e = text.range(of: "</string>", range: r.upperBound..<text.endIndex) {
-            return "应答 \(text[r.upperBound..<e.lowerBound])（隧道数据交换正常）"
+            return "应答 \(text[r.upperBound..<e.lowerBound])（握手可用）"
         }
         return "应答原文前 120 字：\(String(text.prefix(120)))"
+    }
+
+    /// v0.2.0：探测结论 → 握手该连哪个地址。回环通就直连本机（不绕隧道、不受 LocalDevVPN 策略影响），
+    /// 否则退回隧道对端 10.7.0.1。
+    static func preferredPeerIP() -> String {
+        let loopback = lockdownQueryType(ip: "127.0.0.1")
+        if loopback.contains("握手可用") { return "127.0.0.1" }
+        return "10.7.0.1"
     }
 
     func start(log: @escaping (String, Bool) -> Void) {
@@ -253,6 +261,8 @@ final class TunnelProbe {
                 let content = try String(contentsOfFile: pairingPath, encoding: .utf8)
                 let m = Minimuxer.shared
                 m.set(MinimuxerParams(backend: .libimobiledevice))
+                // v0.2.0：先判断握手该连哪个地址（回环直连优先，隧道对端兜底）
+                let peerIP = Self.preferredPeerIP()
                 await m.core.bindConnectionConfig(ConnectionConfigBinding(
                     setTunnelIfaceIp: { _ in },
                     setTunnelPeerIp: { _ in },
@@ -261,7 +271,7 @@ final class TunnelProbe {
                     setTunnelIfaceSubnetMask: { _ in },
                     getRemoteServerIp: { "" },
                     setRemoteReachable: { _ in },
-                    getOverrideTunnelPeerIp: { "10.7.0.1" },
+                    getOverrideTunnelPeerIp: { peerIP },
                     setOverrideTunnelPeerReachable: { _ in },
                     getConnectionMode: { .localVPN }
                 ))
@@ -274,9 +284,9 @@ final class TunnelProbe {
                 #if canImport(PallasCore)
                 lg("C 库调试开关：\(PallasBridge.enableDebug() == 1 ? "idevice 调试已开" : "失败")", false)
                 #endif
-                lg("回环回声探针：\(Self.loopbackEchoTest())", false)
-                lg("lockdown 空闲探针：\(Self.lockdownIdleProbe())", false)
-                lg("lockdown QueryType 直探：\(Self.lockdownQueryType())", false)
+                lg("lockdown 直探 本机127.0.0.1: \(Self.lockdownQueryType(ip: "127.0.0.1"))", false)
+                lg("lockdown 直探 隧道10.7.0.1: \(Self.lockdownQueryType(ip: "10.7.0.1"))", false)
+                lg("握手地址选定：\(peerIP)", false)
                 lg("预检：tunnel=\(tunnelUp()) muxerPort=\(Self.muxerPortUp()) peer27015=\(Self.peerPortUp())", false)
                 try await m.core.start(pairingFile: content, mountPath: docs)
                 lg("minimuxer 已启动（假 usbmuxd 就位，C 库自动走隧道）", false)
