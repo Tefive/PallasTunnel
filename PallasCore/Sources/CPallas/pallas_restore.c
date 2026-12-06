@@ -254,20 +254,49 @@ static int read_exact(int s, void *buf, size_t n) {
     return 0;
 }
 
-static int pallas_usbmux_handle(void) {
-    const char *path = "/var/run/usbmuxd";
-    int s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s < 0) { logmsg(1, "usbmuxd socket() 失败 errno=%d", errno); return -1; }
-    struct sockaddr_un un;
-    memset(&un, 0, sizeof(un));
-    un.sun_family = AF_UNIX;
-    strncpy(un.sun_path, path, sizeof(un.sun_path) - 1);
+/* v0.3.9：设备内 usbmuxd 的可能入口——unix socket 与 27015 TCP 都试。
+ * 隧道那头 10.7.0.1 就是设备本机，127.0.0.1 会被沙盒 EPERM。 */
+static int mux_connect(const char *target) {
+    int s = -1;
+    if (!strncmp(target, "unix:", 5)) {
+        s = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (s < 0) return -1;
+        struct sockaddr_un un;
+        memset(&un, 0, sizeof(un));
+        un.sun_family = AF_UNIX;
+        strncpy(un.sun_path, target + 5, sizeof(un.sun_path) - 1);
+        if (connect(s, (struct sockaddr *)&un, sizeof(un)) != 0) {
+            int e = errno; close(s); errno = e; return -1;
+        }
+    } else {
+        const char *hp = target + 4;
+        const char *colon = strrchr(hp, ':');
+        if (!colon) return -1;
+        char host[64];
+        size_t hl = (size_t)(colon - hp);
+        if (hl >= sizeof(host)) return -1;
+        memcpy(host, hp, hl); host[hl] = 0;
+        s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s < 0) return -1;
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((unsigned short)atoi(colon + 1));
+        if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) { close(s); return -1; }
+        if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            int e = errno; close(s); errno = e; return -1;
+        }
+    }
     struct timeval tv = {2, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    if (connect(s, (struct sockaddr *)&un, sizeof(un)) != 0) {
-        logmsg(1, "连 %s 失败 errno=%d", path, errno);
-        close(s);
+    return s;
+}
+
+static int pallas_usbmux_handle(const char *target) {
+    int s = mux_connect(target);
+    if (s < 0) {
+        logmsg(1, "中继 %s 连不上 errno=%d", target, errno);
         return -1;
     }
     const char *body =
@@ -307,7 +336,7 @@ static int pallas_usbmux_handle(void) {
         p = strstr(p, "<integer>");
         if (p) handle = atoi(p + 9);
     }
-    logmsg(handle >= 0 ? 0 : 1, "本机 usbmuxd DeviceID=%d（回包 %u 字节）", handle, rlen);
+    logmsg(handle >= 0 ? 0 : 1, "中继 %s → DeviceID=%d（回包 %u 字节）", target, handle, rlen);
     free(buf);
     return handle;
 }
@@ -355,24 +384,26 @@ static int open_device(const char *udid, idevice_t *dev, void **sess) {
     const char *envaddr = getenv("USBMUXD_SOCKET_ADDRESS");
     logmsg(0, "C 侧 USBMUXD_SOCKET_ADDRESS=%s", envaddr ? envaddr : "(空)");
 
-    /* v0.3.8 首选：走设备自带的 usbmuxd（唯一能拿到服务的中继） */
-    if (access("/var/run/usbmuxd", F_OK) == 0) {
-        setenv("USBMUXD_SOCKET_ADDRESS", "/var/run/usbmuxd", 1);
-        int h = pallas_usbmux_handle();
-        if (h >= 0) {
-            idevice_t d = pallas_make_mux_device(udid, (uint32_t)h);
-            if (d && pallas_ld_open(d, sess) == 0 && *sess) {
-                *dev = d;
-                logmsg(0, "已通过本机 usbmuxd 建好 lockdown 会话");
-                return 0;
-            }
-            logmsg(1, "usbmuxd 中继会话建立失败，回落直连模式");
-            if (d) release_dev(d);
-            *sess = NULL;
+    /* v0.3.8/0.3.9：走设备自带的 usbmuxd（唯一能拿到服务的中继）。
+     * USB 实测：mobilebackup2 经 usbmuxd 立刻发 VersionExchange；直连服务端口必被关。
+     * 设备内入口依次试：unix socket → 隧道对端 27015 → 本机回环 27015。 */
+    static const char *targets[] = {"unix:/var/run/usbmuxd", "tcp:10.7.0.1:27015", "tcp:127.0.0.1:27015", NULL};
+    for (int ti = 0; targets[ti]; ti++) {
+        int h = pallas_usbmux_handle(targets[ti]);
+        if (h < 0) continue;
+        const char *spec = targets[ti] + (targets[ti][0] == 'u' ? 5 : 4);
+        setenv("USBMUXD_SOCKET_ADDRESS", spec, 1);
+        idevice_t d = pallas_make_mux_device(udid, (uint32_t)h);
+        if (d && pallas_ld_open(d, sess) == 0 && *sess) {
+            *dev = d;
+            logmsg(0, "已通过中继 %s 建好 lockdown 会话", spec);
+            return 0;
         }
-    } else {
-        logmsg(1, "没有 /var/run/usbmuxd，回落直连模式");
+        logmsg(1, "中继 %s 会话建立失败，换下一个入口", spec);
+        if (d) release_dev(d);
+        *sess = NULL;
     }
+    logmsg(1, "所有 usbmuxd 入口都不可用，回落直连模式");
 
     /* 首选：直连隧道对端 lockdown 口，完全不查设备列表 */
     const char *peer = getenv("PALLAS_PEER_IP");
