@@ -24,6 +24,9 @@ public enum PallasBridge {
         return pallas_probe(udid, cb, ctx) == 0
     }
 
+    /// v0.1.7：开启 libimobiledevice/libusbmuxd 调试输出（stderr → pallas.log）。
+    public static func enableDebug() -> Int32 { pallas_enable_debug() }
+
     /// 取 lockdown 值（Manifest.plist 的 Lockdown 字典用）。
     public static func lockdownValue(udid: String, key: String) -> String? {
         var out: UnsafeMutablePointer<CChar>? = nil

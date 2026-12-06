@@ -26,6 +26,8 @@ typedef struct plist_st *plist_t;
 /* idevice / lockdown */
 int idevice_new_with_options(idevice_t *device, const char *udid, int options);
 void idevice_free(idevice_t device);
+void idevice_set_debug_level(int level);
+void usbmuxd_set_debug_level(int level);
 int lockdownd_client_new_with_handshake(idevice_t device, lockdownd_client_t *client, const char *label);
 void lockdownd_client_free(lockdownd_client_t client);
 int lockdownd_start_service(lockdownd_client_t client, const char *identifier, lockdownd_service_descriptor_t *service);
@@ -448,4 +450,10 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     }
     logmsg(1, "Restore Failed（%d）", result_code);
     return result_code ? result_code : -1;
+}
+
+int pallas_enable_debug(void) {
+    idevice_set_debug_level(1);
+    usbmuxd_set_debug_level(1);
+    return 1;
 }

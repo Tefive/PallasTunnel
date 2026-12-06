@@ -130,18 +130,76 @@ final class TunnelProbe {
 
     // MARK: - ① 起 minimuxer
 
-    /// v0.1.6：libimobiledevice/libusbmuxd 的调试等级只能调函数开（环境变量无效），
-    /// 用 dlsym 直取符号，避免依赖头文件暴露。开启后 C 库详细日志走 stderr → pallas.log。
-    static func enableCLibDebug() -> String {
-        var done: [String] = []
-        for name in ["idevice_set_debug_level", "usbmuxd_set_debug_level"] {
-            if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) {
-                let fn = unsafeBitCast(sym, to: (@convention(c) (Int32) -> Void).self)
-                fn(1)
-                done.append(name)
+    /// v0.1.7：自架回声监听（0.0.0.0:62079）＋ BSD socket 经 10.7.0.1:62079 往返 ping/pong。
+    /// 区分"回环隧道传不了数据"与"lockdownd 自己 reset TCP 客户端"。
+    static func loopbackEchoTest() -> String {
+        let lfd = socket(AF_INET, SOCK_STREAM, 0)
+        guard lfd >= 0 else { return "listener socket 失败" }
+        defer { close(lfd) }
+        var on: Int32 = 1
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+        var la = sockaddr_in()
+        la.sin_family = sa_family_t(AF_INET)
+        la.sin_port = UInt16(62079).bigEndian
+        la.sin_addr.s_addr = INADDR_ANY.bigEndian
+        let brc = withUnsafePointer(to: &la) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        return done.isEmpty ? "未找到符号（调试未开启）" : done.joined(separator: ", ")
+        guard brc == 0, listen(lfd, 1) == 0 else { return "bind/listen 失败 errno=\(errno)" }
+        let cfd = socket(AF_INET, SOCK_STREAM, 0)
+        guard cfd >= 0 else { return "client socket 失败" }
+        defer { close(cfd) }
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var ca = sockaddr_in()
+        ca.sin_family = sa_family_t(AF_INET)
+        ca.sin_port = UInt16(62079).bigEndian
+        ca.sin_addr.s_addr = inet_addr("10.7.0.1")
+        let crc = withUnsafePointer(to: &ca) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(cfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard crc == 0 else { return "connect 失败 errno=\(errno)" }
+        let afd = accept(lfd, nil, nil)
+        guard afd >= 0 else { return "accept 失败 errno=\(errno)" }
+        defer { close(afd) }
+        setsockopt(afd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var ping = Array("ping".utf8)
+        guard send(cfd, &ping, 4, 0) == 4 else { return "client send 失败 errno=\(errno)" }
+        var buf = [UInt8](repeating: 0, count: 4)
+        guard recv(afd, &buf, 4, MSG_WAITALL) == 4 else { return "server recv 失败 errno=\(errno)（隧道去程断）" }
+        var pong = Array("pong".utf8)
+        guard send(afd, &pong, 4, 0) == 4 else { return "server send 失败 errno=\(errno)" }
+        guard recv(cfd, &buf, 4, MSG_WAITALL) == 4 else { return "client recv 失败 errno=\(errno)（隧道回程断）" }
+        return String(decoding: buf, as: UTF8.self) == "pong" ? "ping/pong 往返正常（隧道能传数据）" : "应答内容不对"
+    }
+
+    /// v0.1.7：连 62078 后不发任何数据，静等 1 秒看对端是否主动 reset/close。
+    static func lockdownIdleProbe() -> String {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return "socket 失败" }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(62078).bigEndian
+        addr.sin_addr.s_addr = inet_addr("10.7.0.1")
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { return "connect 失败 errno=\(errno)" }
+        var b: UInt8 = 0
+        let n = recv(fd, &b, 1, 0)
+        if n == 0 { return "对端空闲即关闭（EOF）" }
+        if n < 0 { return errno == 54 ? "空闲即被 RST（errno 54）" : "静默无数据（errno=\(errno)，超时属正常）" }
+        return "收到意外数据 \(b)"
     }
 
     /// v0.1.6：纯 BSD socket 直连 10.7.0.1:62078 发 lockdown QueryType，
@@ -212,8 +270,12 @@ final class TunnelProbe {
                 // 握手失败的具体错误码会在崩溃前落盘，供下一轮精确修复
                 setenv("IDEVICE_DEBUG", "1", 1)
                 setenv("USBMUXD_DEBUG", "1", 1)
-                // v0.1.6：环境变量对这两个库无效，必须调函数开关（dlsym 直取符号）
-                lg("C 库调试开关：\(Self.enableCLibDebug())", false)
+                // v0.1.7：调试开关改由 CPallas 真调用（dlsym 因 dead-strip 取不到符号）
+                #if canImport(PallasCore)
+                lg("C 库调试开关：\(PallasBridge.enableDebug() == 1 ? "已开启" : "失败")", false)
+                #endif
+                lg("回环回声探针：\(Self.loopbackEchoTest())", false)
+                lg("lockdown 空闲探针：\(Self.lockdownIdleProbe())", false)
                 lg("lockdown QueryType 直探：\(Self.lockdownQueryType())", false)
                 lg("预检：tunnel=\(tunnelUp()) muxerPort=\(Self.muxerPortUp()) peer27015=\(Self.peerPortUp())", false)
                 try await m.core.start(pairingFile: content, mountPath: docs)
