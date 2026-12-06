@@ -479,30 +479,10 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     idevice_t dev = NULL; void *sess = NULL;
     if (open_device(udid, &dev, &sess) != 0) return -1;
 
-    /* AFC 同步锁（best-effort，与电脑版一致） */
-    pallas_svc_t afcsvc;
-    if (pallas_ld_start_service(sess, "com.apple.afc", &afcsvc) == 0) {
-        int ae = tcp_probe(peer_ip(), afcsvc.port);
-        logmsg(ae == 0 ? 0 : 1, "服务端口自查 afc %s:%u → %s", peer_ip(), afcsvc.port,
-               ae == 0 ? "可连" : strerror(ae));
-        afc_client_t afc = NULL;
-        int arc = -1;
-        for (int i = 0; i < 3 && !afc; i++) {
-            arc = (int)afc_client_new(dev, &afcsvc, &afc);
-            if (arc == 0 && afc) break;
-            logmsg(1, "afc_client_new 第 %d 次: %d", i + 1, arc);
-            usleep(400 * 1000);
-        }
-        if (arc == 0 && afc) {
-            uint64_t handle = 0;
-            if (afc_file_open(afc, "/com.apple.itunes.lock_sync", 2, &handle) == 0 && handle) {
-                afc_file_lock(afc, handle, 2);
-                afc_file_close(afc, handle);
-            }
-            afc_client_free(afc);
-        }
-        free(afcsvc.identifier);
-    }
+    /* v0.3.5：去掉 AFC 同步锁那一步（电脑版用来挡 iTunes 并发同步）。
+     * 真机 23:46 崩溃：afc_client_new 内部 libmalloc "pointer being freed was not
+     * allocated" → abort，直接打断 ③。这一步纯属保险，不是恢复必需，
+     * 而且本机没有 iTunes 并发同步的场景，删掉最稳。 */
 
     pallas_svc_t svc;
     int err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
