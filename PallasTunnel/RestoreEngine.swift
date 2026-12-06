@@ -116,11 +116,11 @@ struct RestoreEngine {
             log("配对文件缺失（重装会清空 Documents）：先导回 pallas.mobiledevicepairing 再跑", true)
             return
         }
-        guard TunnelProbe.shared.tunnelUp() else {
+        if TunnelProbe.chosenPeer == "10.7.0.1" && !TunnelProbe.shared.tunnelUp() {
             log("未检测到隧道：先连 LocalDevVPN，再跑 ①/②", true)
             return
         }
-        setenv("PALLAS_PEER_IP", "10.7.0.1", 1)
+        setenv("PALLAS_PEER_IP", TunnelProbe.chosenPeer, 1)
         let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
             DispatchQueue.main.async { log(msg, err) }
         }

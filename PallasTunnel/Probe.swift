@@ -243,12 +243,53 @@ final class TunnelProbe {
         return "应答原文前 120 字：\(String(text.prefix(120)))"
     }
 
-    /// v0.2.0：探测结论 → 握手该连哪个地址。回环通就直连本机（不绕隧道、不受 LocalDevVPN 策略影响），
-    /// 否则退回隧道对端 10.7.0.1。
+    /// v0.3.4：本机所有 IPv4（不含回环）。
+    /// 用途：设备自己连自己——服务端口（afc/mobilebackup2）在 Wi-Fi 地址上是真监听的。
+    static func localIPv4s() -> [String] {
+        var out: [String] = []
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0 else { return out }
+        defer { freeifaddrs(ifap) }
+        var cur = ifap
+        while let p = cur {
+            let ifa = p.pointee
+            if let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len),
+                               &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.hasPrefix("127.") && !out.contains(ip) { out.append(ip) }
+                }
+            }
+            cur = ifa.ifa_next
+        }
+        return out
+    }
+
+    /// v0.3.4：全流程统一用这个地址（lockdown + 服务端口）。
+    static var chosenPeer = "10.7.0.1"
+
+    /// v0.3.4：依次直探 62078，第一个应答的地址胜出。
+    /// 真机 23:12 的教训：隧道（LocalDevVPN）能连 62078，但 StartService 拿到的
+    /// afc/mobilebackup2 端口在隧道上连不上（MuxError -3）；同一台设备自己的
+    /// Wi-Fi 地址上这些端口是真实监听的（电脑侧 LAN 直连实测可通）。
+    static func choosePeer(log: @escaping (String, Bool) -> Void) -> String {
+        var cands = localIPv4s()
+        cands.append("10.7.0.1")
+        for ip in cands {
+            let r = lockdownQueryType(ip: ip)
+            log("lockdown 直探 \(ip): \(r)", false)
+            if r.contains("握手可用") { chosenPeer = ip; return ip }
+        }
+        chosenPeer = "10.7.0.1"
+        return chosenPeer
+    }
+
+    /// v0.2.0：探测结论 → 握手该连哪个地址。
     static func preferredPeerIP() -> String {
         let loopback = lockdownQueryType(ip: "127.0.0.1")
         if loopback.contains("握手可用") { return "127.0.0.1" }
-        return "10.7.0.1"
+        return choosePeer { _, _ in }
     }
 
     func start(log: @escaping (String, Bool) -> Void) {
@@ -264,7 +305,7 @@ final class TunnelProbe {
                 let m = Minimuxer.shared
                 m.set(MinimuxerParams(backend: .libimobiledevice))
                 // v0.2.0：先判断握手该连哪个地址（回环直连优先，隧道对端兜底）
-                let peerIP = Self.preferredPeerIP()
+                let peerIP = Self.choosePeer(log: lg)
                 await m.core.bindConnectionConfig(ConnectionConfigBinding(
                     setTunnelIfaceIp: { _ in },
                     setTunnelPeerIp: { _ in },
@@ -290,7 +331,6 @@ final class TunnelProbe {
                 lg("SystemBUID：\(Self.pairingValue("SystemBUID") == nil ? "缺失" : "已装载")", false)
                 #endif
                 lg("lockdown 直探 本机127.0.0.1: \(Self.lockdownQueryType(ip: "127.0.0.1"))", false)
-                lg("lockdown 直探 隧道10.7.0.1: \(Self.lockdownQueryType(ip: "10.7.0.1"))", false)
                 lg("握手地址选定：\(peerIP)", false)
                 lg("预检：tunnel=\(tunnelUp()) muxerPort=\(Self.muxerPortUp()) peer27015=\(Self.peerPortUp())", false)
                 // v0.2.5：先起自己的 usbmuxd（27015）再启动 minimuxer，
@@ -362,7 +402,8 @@ final class TunnelProbe {
                 lg("配对文件没了（重装会清空 Documents）：把 pallas.mobiledevicepairing 存进「文件 → 我的 iPhone → Pallas Tunnel」，或从微信直接「用其他应用打开」导进来，再点 ②", true)
                 return
             }
-            setenv("PALLAS_PEER_IP", "10.7.0.1", 1)
+            setenv("PALLAS_PEER_IP", TunnelProbe.chosenPeer, 1)
+            lg("C 侧对端：\(TunnelProbe.chosenPeer)（服务端口也走这个地址）", false)
             if PallasBridge.probe(udid: udid, log: lg) {
                 lg("探测通过：可以执行写入", false)
             }

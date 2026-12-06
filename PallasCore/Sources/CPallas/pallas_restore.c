@@ -236,6 +236,31 @@ static idevice_t pallas_make_net_device(const char *udid, const char *ip) {
  * 所以设备一律不释放：进程寿命很短，泄漏这点内存无害。 */
 static void release_dev(idevice_t d) { (void)d; }
 
+/* v0.3.4：服务端口连通性自查（只连不发，立刻关）。
+ * 真机 23:12 的现场：StartService 拿到 afc/backup2 端口后 client_new 直接 MuxError，
+ * 到底是端口连不上还是别的原因，靠这一行 errno 分开。 */
+static int tcp_probe(const char *ip, unsigned short port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return errno;
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) { close(fd); return EINVAL; }
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    int e = (rc == 0) ? 0 : errno;
+    close(fd);
+    return e;
+}
+
+static const char *peer_ip(void) {
+    const char *p = getenv("PALLAS_PEER_IP");
+    return (p && p[0]) ? p : "10.7.0.1";
+}
+
 static int open_device(const char *udid, idevice_t *dev, void **sess) {
     int err = -3;
     *dev = NULL; *sess = NULL;
@@ -310,6 +335,9 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
         return -1;
     }
     logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d）", svc.port, (int)svc.ssl_enabled);
+    int pe = tcp_probe(peer_ip(), svc.port);
+    logmsg(pe == 0 ? 0 : 1, "服务端口自查 %s:%u → %s", peer_ip(), svc.port,
+           pe == 0 ? "可连" : strerror(pe));
     free(svc.identifier);
     pallas_ld_close(sess); release_dev(dev);
     return 0;
@@ -454,8 +482,18 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     /* AFC 同步锁（best-effort，与电脑版一致） */
     pallas_svc_t afcsvc;
     if (pallas_ld_start_service(sess, "com.apple.afc", &afcsvc) == 0) {
+        int ae = tcp_probe(peer_ip(), afcsvc.port);
+        logmsg(ae == 0 ? 0 : 1, "服务端口自查 afc %s:%u → %s", peer_ip(), afcsvc.port,
+               ae == 0 ? "可连" : strerror(ae));
         afc_client_t afc = NULL;
-        if (afc_client_new(dev, &afcsvc, &afc) == 0 && afc) {
+        int arc = -1;
+        for (int i = 0; i < 3 && !afc; i++) {
+            arc = (int)afc_client_new(dev, &afcsvc, &afc);
+            if (arc == 0 && afc) break;
+            logmsg(1, "afc_client_new 第 %d 次: %d", i + 1, arc);
+            usleep(400 * 1000);
+        }
+        if (arc == 0 && afc) {
             uint64_t handle = 0;
             if (afc_file_open(afc, "/com.apple.itunes.lock_sync", 2, &handle) == 0 && handle) {
                 afc_file_lock(afc, handle, 2);
@@ -474,7 +512,16 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
         return -1;
     }
     mobilebackup2_client_t mb2 = NULL;
-    err = mobilebackup2_client_new(dev, &svc, &mb2);
+    int pe = tcp_probe(peer_ip(), svc.port);
+    logmsg(pe == 0 ? 0 : 1, "服务端口自查 backup2 %s:%u → %s", peer_ip(), svc.port,
+           pe == 0 ? "可连" : strerror(pe));
+    for (int i = 0; i < 3; i++) {
+        mb2 = NULL;
+        err = mobilebackup2_client_new(dev, &svc, &mb2);
+        if (err == 0 && mb2) break;
+        logmsg(1, "mobilebackup2_client_new 第 %d 次: %d", i + 1, err);
+        usleep(400 * 1000);
+    }
     free(svc.identifier);
     if (err != 0 || !mb2) {
         logmsg(1, "mobilebackup2_client_new: %d", err);
