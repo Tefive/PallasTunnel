@@ -484,25 +484,31 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
      * allocated" → abort，直接打断 ③。这一步纯属保险，不是恢复必需，
      * 而且本机没有 iTunes 并发同步的场景，删掉最稳。 */
 
-    pallas_svc_t svc;
-    int err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
-    if (err != 0) {
-        logmsg(1, "启动 mobilebackup2 失败");
-        pallas_ld_close(sess); release_dev(dev);
-        return -1;
-    }
+    /* v0.3.6：证据（真机 00:14:58）——我们先 tcp_probe 到 63990「可连」，
+     * 紧接着库自己连同一个端口得到 Connection refused。
+     * 说明设备上的服务监听是「一次性」的：先被我们那次探测握手吃掉就没了。
+     * 所以 ③ 里不再预连端口，改成：每次重新 StartService 拿新端口 → 等 120ms → 直接交给库连。
+     */
     mobilebackup2_client_t mb2 = NULL;
-    int pe = tcp_probe(peer_ip(), svc.port);
-    logmsg(pe == 0 ? 0 : 1, "服务端口自查 backup2 %s:%u → %s", peer_ip(), svc.port,
-           pe == 0 ? "可连" : strerror(pe));
-    for (int i = 0; i < 3; i++) {
-        mb2 = NULL;
+    int err = -1;
+    for (int att = 0; att < 5 && !mb2; att++) {
+        pallas_svc_t svc;
+        err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
+        if (err != 0) {
+            logmsg(1, "启动 mobilebackup2 失败: %d（第 %d 次）", err, att + 1);
+            usleep(400 * 1000);
+            continue;
+        }
+        logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d，第 %d 次）",
+               svc.port, (int)svc.ssl_enabled, att + 1);
+        usleep(120 * 1000);
         err = mobilebackup2_client_new(dev, &svc, &mb2);
+        free(svc.identifier);
         if (err == 0 && mb2) break;
-        logmsg(1, "mobilebackup2_client_new 第 %d 次: %d", i + 1, err);
-        usleep(400 * 1000);
+        logmsg(1, "mobilebackup2_client_new 第 %d 次: %d", att + 1, err);
+        mb2 = NULL;
+        usleep(500 * 1000);
     }
-    free(svc.identifier);
     if (err != 0 || !mb2) {
         logmsg(1, "mobilebackup2_client_new: %d", err);
         pallas_ld_close(sess); release_dev(dev);
