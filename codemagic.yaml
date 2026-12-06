@@ -12,6 +12,24 @@ workflows:
         script: |
           mkdir -p vendor
           git clone --depth 1 --branch develop https://github.com/SideStore/minimuxer vendor/minimuxer
+      - name: 补丁 minimuxer：fetchUDID 先用配对记录里的 UDID，别去握手
+        script: |
+          python3 - <<'PY'
+          p = "vendor/minimuxer/DeviceGateway/libimobiledevice/LibimobiledeviceGateway.swift"
+          s = open(p).read()
+          old = "    func syncFetchUDID() throws -> String {\n        try verifyInitialized()"
+          new = (
+              "    func syncFetchUDID() throws -> String {\n"
+              "        if let cached = cachedUDID, !cached.isEmpty {\n"
+              "            debugLog(\"[LibimobiledeviceGateway] syncFetchUDID: use pairing UDID, skip handshake\")\n"
+              "            return cached\n"
+              "        }\n"
+              "        try verifyInitialized()"
+          )
+          assert old in s, "patch anchor not found"
+          open(p, "w").write(s.replace(old, new, 1))
+          print("patched syncFetchUDID OK")
+          PY
       - name: 生成工程
         script: xcodegen generate
       - name: 编译
