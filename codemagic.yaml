@@ -45,6 +45,17 @@ workflows:
           open(p, "w").write(s.replace(old, new, 1))
           print("patched ListDevices OK")
           PY
+      - name: 补丁 minimuxer：自带假 usbmuxd 挪到 27017，把 27015 让给 PallasMux
+        script: |
+          python3 - <<'PY'
+          p = "vendor/minimuxer/Common/MinimuxerConstants.swift"
+          s = open(p).read()
+          old = "public static let usbmuxdPort: UInt16 = 27015"
+          new = "public static let usbmuxdPort: UInt16 = 27017"
+          assert old in s, "usbmuxdPort anchor not found"
+          open(p, "w").write(s.replace(old, new, 1))
+          print("patched usbmuxdPort -> 27017")
+          PY
       - name: 生成工程
         script: xcodegen generate
       - name: 编译

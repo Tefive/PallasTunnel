@@ -178,6 +178,9 @@ static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld)
      *   ② 仍失败则按“列表第一个设备”查 4 次（UDID 匹配不上时也能连）
      *   ③ 全失败就把列表原文打进日志，作为下一轮的直接证据 */
     int err = -3;
+    const char *envaddr = getenv("USBMUXD_SOCKET_ADDRESS");
+    logmsg(0, "C 侧 USBMUXD_SOCKET_ADDRESS=%s", envaddr ? envaddr : "(空)");
+    dump_mux_devices();   /* v0.2.5：先取证，再建连 */
     for (int i = 0; i < 3; i++) {
         err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
         if (err == 0 && *dev) break;

@@ -293,6 +293,16 @@ final class TunnelProbe {
                 lg("lockdown 直探 隧道10.7.0.1: \(Self.lockdownQueryType(ip: "10.7.0.1"))", false)
                 lg("握手地址选定：\(peerIP)", false)
                 lg("预检：tunnel=\(tunnelUp()) muxerPort=\(Self.muxerPortUp()) peer27015=\(Self.peerPortUp())", false)
+                // v0.2.5：先起自己的 usbmuxd（27015）再启动 minimuxer，
+                // 保证 libimobiledevice 第一次取地址时看到的就是我们；
+                // minimuxer 自己的假 usbmuxd 在构建时被挪到 27017，不会再抢这个端口。
+                let earlyUDID = Self.pairingUDID()
+                let muxOK = PallasMux.shared.start(pairingPath: pairingPath,
+                                                   udid: earlyUDID ?? "",
+                                                   buid: Self.pairingValue("SystemBUID"))
+                setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
+                lg(muxOK ? "PallasMux 已就位（\(PallasMux.socketAddress)），C 库走自建 usbmuxd"
+                         : "PallasMux 启动失败：\(PallasMux.socketAddress) 被占用？", !muxOK)
                 try await m.core.start(pairingFile: content, mountPath: docs)
                 lg("minimuxer 已启动（假 usbmuxd 就位，C 库自动走隧道）", false)
 
@@ -316,15 +326,10 @@ final class TunnelProbe {
                 lg("Manifest 设备信息已用本机值＋配对 UDID 组装（零握手）", false)
                 lg("注意：minimuxer 要求 Wi-Fi 接口在线（设置里 Wi-Fi 开着即可）", false)
 
-                // v0.2.4：换成我们自己起的 usbmuxd（27016）。
-                // minimuxer 那个假 usbmuxd 在对端 IP 被清空后会回空设备表（② 报 -3 的直接原因），
-                // 我们无法改它的内部状态，所以自建一个，把 C 库的 USBMUXD_SOCKET_ADDRESS 指过来。
-                let muxOK = PallasMux.shared.start(pairingPath: pairingPath,
-                                                   udid: udid,
-                                                   buid: Self.pairingValue("SystemBUID"))
+                // v0.2.4：minimuxer 启动过程中会把 USBMUXD_SOCKET_ADDRESS 写回自己的地址，
+                // 这里再压一次，确保后续 C 调用走我们自己的 27015。
                 setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
-                lg(muxOK ? "PallasMux 已就位（\(PallasMux.socketAddress)），C 库改走自建 usbmuxd"
-                         : "PallasMux 启动失败，退回 minimuxer 的 27015", !muxOK)
+                lg("C 库地址已锁定：\(PallasMux.socketAddress)", false)
             } catch {
                 lg("minimuxer 启动失败：\(error)", true)
             }

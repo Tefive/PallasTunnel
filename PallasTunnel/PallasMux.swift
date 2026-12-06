@@ -18,8 +18,9 @@ final class PallasMux {
 
     static let shared = PallasMux()
 
-    /// 与 minimuxer 的 27015 错开，避免抢端口
-    static let port: UInt16 = 27016
+    /// v0.2.5：直接占用 27015（libimobiledevice 认定/缓存的默认地址）。
+    /// minimuxer 自带的假 usbmuxd 在构建时被改到 27017，不会冲突。
+    static let port: UInt16 = 27015
     static var socketAddress: String { "127.0.0.1:\(port)" }
 
     /// 隧道对端（设备侧）地址
