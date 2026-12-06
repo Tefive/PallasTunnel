@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <netdb.h>
 #include <arpa/inet.h>
@@ -236,6 +237,93 @@ static idevice_t pallas_make_net_device(const char *udid, const char *ip) {
  * 所以设备一律不释放：进程寿命很短，泄漏这点内存无害。 */
 static void release_dev(idevice_t d) { (void)d; }
 
+/* ---- v0.3.8：改走设备自带的 usbmuxd（/var/run/usbmuxd）----
+ * USB 实测（2026-12-07）：mobilebackup2 走 usbmuxd 时设备立刻发 DLMessageVersionExchange。
+ * 直连服务端口（Wi-Fi 或隧道）一律在 TLS 之后被设备关掉，AFC 也一样。
+ * 所以手机端唯一可用的中继就是设备自己的 usbmuxd：我们自己发 ListDevices 拿本机
+ * DeviceID（不经过库，避开 PLIST_INT 解析坑），再按 CONNECTION_USBMUXD 造设备，
+ * 让 idevice_connect() → usbmuxd_connect(handle, port) 由它转给本地服务。 */
+
+static int read_exact(int s, void *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = recv(s, (char *)buf + off, n - off, 0);
+        if (r <= 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+static int pallas_usbmux_handle(void) {
+    const char *path = "/var/run/usbmuxd";
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) { logmsg(1, "usbmuxd socket() 失败 errno=%d", errno); return -1; }
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    strncpy(un.sun_path, path, sizeof(un.sun_path) - 1);
+    struct timeval tv = {2, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(s, (struct sockaddr *)&un, sizeof(un)) != 0) {
+        logmsg(1, "连 %s 失败 errno=%d", path, errno);
+        close(s);
+        return -1;
+    }
+    const char *body =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+        "<plist version=\"1.0\"><dict>"
+        "<key>MessageType</key><string>ListDevices</string>"
+        "<key>ProgName</key><string>Pallas</string>"
+        "<key>ClientVersionString</key><string>Pallas</string>"
+        "</dict></plist>";
+    uint32_t blen = (uint32_t)strlen(body), total = blen + 16;
+    unsigned char hdr[16];
+    uint32_t ver = 1, type = 8, tag = 1;
+    memcpy(hdr, &total, 4); memcpy(hdr + 4, &ver, 4);
+    memcpy(hdr + 8, &type, 4); memcpy(hdr + 12, &tag, 4);
+    if (send(s, hdr, 16, 0) != 16 || send(s, body, blen, 0) != (ssize_t)blen) {
+        logmsg(1, "usbmuxd 发 ListDevices 失败 errno=%d", errno);
+        close(s);
+        return -1;
+    }
+    unsigned char rh[16];
+    if (read_exact(s, rh, 4) != 0) { close(s); return -1; }
+    uint32_t rlen;
+    memcpy(&rlen, rh, 4);
+    if (rlen < 16 || rlen > (1u << 20)) { close(s); return -1; }
+    if (read_exact(s, rh + 4, 12) != 0) { close(s); return -1; }
+    unsigned char *buf = (unsigned char *)calloc(1, rlen - 16 + 1);
+    if (!buf) { close(s); return -1; }
+    if (read_exact(s, buf, rlen - 16) != 0) { free(buf); close(s); return -1; }
+    close(s);
+
+    /* 从回包里抠 DeviceID：<key>DeviceID</key> 后面紧跟 <integer>N</integer> */
+    int handle = -1;
+    char *p = strstr((char *)buf, "<key>DeviceID</key>");
+    if (p) {
+        p = strstr(p, "<integer>");
+        if (p) handle = atoi(p + 9);
+    }
+    logmsg(handle >= 0 ? 0 : 1, "本机 usbmuxd DeviceID=%d（回包 %u 字节）", handle, rlen);
+    free(buf);
+    return handle;
+}
+
+static idevice_t pallas_make_mux_device(const char *udid, uint32_t handle) {
+    struct pallas_idevice *d = (struct pallas_idevice *)calloc(1, sizeof(struct pallas_idevice));
+    if (!d) return NULL;
+    d->udid = strdup((udid && udid[0]) ? udid : "00008101-001630C63628001E");
+    if (!d->udid) { free(d); return NULL; }
+    d->mux_id = handle;
+    d->conn_type = 1;                      /* CONNECTION_USBMUXD */
+    d->conn_data = NULL;
+    d->version = 0;
+    return (idevice_t)d;
+}
+
 /* v0.3.4：服务端口连通性自查（只连不发，立刻关）。
  * 真机 23:12 的现场：StartService 拿到 afc/backup2 端口后 client_new 直接 MuxError，
  * 到底是端口连不上还是别的原因，靠这一行 errno 分开。 */
@@ -266,6 +354,25 @@ static int open_device(const char *udid, idevice_t *dev, void **sess) {
     *dev = NULL; *sess = NULL;
     const char *envaddr = getenv("USBMUXD_SOCKET_ADDRESS");
     logmsg(0, "C 侧 USBMUXD_SOCKET_ADDRESS=%s", envaddr ? envaddr : "(空)");
+
+    /* v0.3.8 首选：走设备自带的 usbmuxd（唯一能拿到服务的中继） */
+    if (access("/var/run/usbmuxd", F_OK) == 0) {
+        setenv("USBMUXD_SOCKET_ADDRESS", "/var/run/usbmuxd", 1);
+        int h = pallas_usbmux_handle();
+        if (h >= 0) {
+            idevice_t d = pallas_make_mux_device(udid, (uint32_t)h);
+            if (d && pallas_ld_open(d, sess) == 0 && *sess) {
+                *dev = d;
+                logmsg(0, "已通过本机 usbmuxd 建好 lockdown 会话");
+                return 0;
+            }
+            logmsg(1, "usbmuxd 中继会话建立失败，回落直连模式");
+            if (d) release_dev(d);
+            *sess = NULL;
+        }
+    } else {
+        logmsg(1, "没有 /var/run/usbmuxd，回落直连模式");
+    }
 
     /* 首选：直连隧道对端 lockdown 口，完全不查设备列表 */
     const char *peer = getenv("PALLAS_PEER_IP");
