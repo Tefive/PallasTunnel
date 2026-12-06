@@ -130,6 +130,59 @@ final class TunnelProbe {
 
     // MARK: - ① 起 minimuxer
 
+    /// v0.1.6：libimobiledevice/libusbmuxd 的调试等级只能调函数开（环境变量无效），
+    /// 用 dlsym 直取符号，避免依赖头文件暴露。开启后 C 库详细日志走 stderr → pallas.log。
+    static func enableCLibDebug() -> String {
+        var done: [String] = []
+        for name in ["idevice_set_debug_level", "usbmuxd_set_debug_level"] {
+            if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) {
+                let fn = unsafeBitCast(sym, to: (@convention(c) (Int32) -> Void).self)
+                fn(1)
+                done.append(name)
+            }
+        }
+        return done.isEmpty ? "未找到符号（调试未开启）" : done.joined(separator: ", ")
+    }
+
+    /// v0.1.6：纯 BSD socket 直连 10.7.0.1:62078 发 lockdown QueryType，
+    /// 不经过 libimobiledevice/假 usbmuxd，验证回环隧道能否承载真实 lockdown 数据交换。
+    static func lockdownQueryType() -> String {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return "socket 失败" }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(62078).bigEndian
+        addr.sin_addr.s_addr = inet_addr("10.7.0.1")
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { return "connect 失败 errno=\(errno)" }
+        let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Request</key><string>QueryType</string></dict></plist>"
+        let body = Array(plist.utf8)
+        var lenBE = UInt32(body.count).bigEndian
+        let hdr = withUnsafeBytes(of: &lenBE) { Array($0) }
+        guard send(fd, hdr, 4, 0) == 4, send(fd, body, body.count, 0) == body.count else {
+            return "send 失败 errno=\(errno)"
+        }
+        var rh = [UInt8](repeating: 0, count: 4)
+        guard recv(fd, &rh, 4, MSG_WAITALL) == 4 else { return "recv 头失败 errno=\(errno)" }
+        let n = Int(UInt32(rh[0]) << 24 | UInt32(rh[1]) << 16 | UInt32(rh[2]) << 8 | UInt32(rh[3]))
+        guard n > 0, n < 65536 else { return "响应长度异常 \(n)" }
+        var rb = [UInt8](repeating: 0, count: n)
+        guard recv(fd, &rb, n, MSG_WAITALL) == n else { return "recv 体失败 errno=\(errno)" }
+        let text = String(decoding: rb, as: UTF8.self)
+        if let r = text.range(of: "<string>"), let e = text.range(of: "</string>", range: r.upperBound..<text.endIndex) {
+            return "应答 \(text[r.upperBound..<e.lowerBound])（隧道数据交换正常）"
+        }
+        return "应答原文前 120 字：\(String(text.prefix(120)))"
+    }
+
     func start(log: @escaping (String, Bool) -> Void) {
         let lg = mainLog(log)
         #if canImport(Minimuxer)
@@ -159,6 +212,9 @@ final class TunnelProbe {
                 // 握手失败的具体错误码会在崩溃前落盘，供下一轮精确修复
                 setenv("IDEVICE_DEBUG", "1", 1)
                 setenv("USBMUXD_DEBUG", "1", 1)
+                // v0.1.6：环境变量对这两个库无效，必须调函数开关（dlsym 直取符号）
+                lg("C 库调试开关：\(Self.enableCLibDebug())", false)
+                lg("lockdown QueryType 直探：\(Self.lockdownQueryType())", false)
                 lg("预检：tunnel=\(tunnelUp()) muxerPort=\(Self.muxerPortUp()) peer27015=\(Self.peerPortUp())", false)
                 try await m.core.start(pairingFile: content, mountPath: docs)
                 lg("minimuxer 已启动（假 usbmuxd 就位，C 库自动走隧道）", false)
