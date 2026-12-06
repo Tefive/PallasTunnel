@@ -7,8 +7,7 @@ options:
 
 packages:
   minimuxer:
-    url: https://github.com/SideStore/minimuxer
-    branch: develop
+    path: vendor/minimuxer
 
 settings:
   base:
@@ -26,6 +25,7 @@ targets:
       - path: PallasTunnel
     dependencies:
       - package: minimuxer
+        product: Minimuxer
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pallas.tunnel

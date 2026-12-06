@@ -8,6 +8,10 @@ workflows:
     scripts:
       - name: 安装 xcodegen
         script: brew install xcodegen
+      - name: 拉取 minimuxer（含 Common/DeviceGateway 本地依赖）
+        script: |
+          mkdir -p vendor
+          git clone --depth 1 --branch develop https://github.com/SideStore/minimuxer vendor/minimuxer
       - name: 生成工程
         script: xcodegen generate
       - name: 编译
