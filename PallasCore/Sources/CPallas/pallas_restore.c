@@ -13,6 +13,8 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 
@@ -119,16 +121,82 @@ void pallas_set_system_buid(const char *buid) {
     g_system_buid[sizeof(g_system_buid) - 1] = '\0';
 }
 
+/* v0.2.4：直接问假 usbmuxd 要一次设备列表，把原文打进日志。
+ * 目的是让日志自带证据：列表是空表、还是有设备但 UDID 不匹配，一眼就能分辨。 */
+static void dump_mux_devices(void) {
+    const char *addr = getenv("USBMUXD_SOCKET_ADDRESS");
+    if (!addr || !*addr) { logmsg(1, "直查 usbmuxd：地址未设置"); return; }
+    const char *colon = strrchr(addr, ':');
+    if (!colon) { logmsg(1, "直查 usbmuxd：地址异常 %s", addr); return; }
+    char host[64];
+    size_t hl = (size_t)(colon - addr);
+    if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+    memcpy(host, addr, hl); host[hl] = 0;
+    int port = atoi(colon + 1);
+
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) { logmsg(1, "直查 usbmuxd：socket errno=%d", errno); return; }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) { logmsg(1, "直查 usbmuxd：地址解析失败 %s", host); close(s); return; }
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) { logmsg(1, "直查 usbmuxd：connect %s:%d errno=%d", host, port, errno); close(s); return; }
+
+    const char *xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+        "<plist version=\"1.0\"><dict><key>MessageType</key><string>ListDevices</string>"
+        "<key>ClientVersionString</key><string>Pallas</string><key>ProgName</key><string>Pallas</string>"
+        "<key>kLibUSBMuxVersion</key><integer>3</integer></dict></plist>";
+    uint32_t plen = (uint32_t)strlen(xml);
+    char hdr[16];
+    be32(plen + 16, hdr); be32(1, hdr + 4); be32(8, hdr + 8); be32(1, hdr + 12);
+    if (send(s, hdr, 16, 0) != 16 || send(s, xml, plen, 0) != (ssize_t)plen) {
+        logmsg(1, "直查 usbmuxd：发送失败 errno=%d", errno); close(s); return;
+    }
+    char lb[4]; size_t got = 0;
+    while (got < 4) { ssize_t r = recv(s, lb + got, 4 - got, 0); if (r <= 0) break; got += (size_t)r; }
+    if (got != 4) { logmsg(1, "直查 usbmuxd：读长度失败（假 usbmuxd 未回包）"); close(s); return; }
+    uint32_t total = rd32(lb);
+    if (total < 16 || total > (1u << 20)) { logmsg(1, "直查 usbmuxd：长度异常 %u", total); close(s); return; }
+    char *buf = (char *)malloc(total + 1);
+    if (!buf) { close(s); return; }
+    size_t need = total - 4, off = 0;
+    while (off < need) { ssize_t r = recv(s, buf + off, need - off, 0); if (r <= 0) break; off += (size_t)r; }
+    buf[off] = 0;
+    for (size_t i = 0; i < off; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c != '\n' && c != '\t' && (c < 0x20 || c > 0x7e)) buf[i] = ' ';
+    }
+    logmsg(0, "直查 usbmuxd：回包 %u 字节：%.700s", total, buf);
+    free(buf); close(s);
+}
+
 static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld) {
-    /* -3 = 设备列表里没设备：假 usbmuxd 刚刚就位/正在刷新时会短暂发生，重试几次即可 */
+    /* -3 = 设备列表里没设备。两段兜底：
+     *   ① 按 UDID 查 3 次（假 usbmuxd 刚就位时可能短暂为空）
+     *   ② 仍失败则按“列表第一个设备”查 4 次（UDID 匹配不上时也能连）
+     *   ③ 全失败就把列表原文打进日志，作为下一轮的直接证据 */
     int err = -3;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 3; i++) {
         err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
         if (err == 0 && *dev) break;
-        logmsg(1, "idevice_new 第 %d 次: %d（-3=列表暂无设备，重试）", i + 1, err);
-        usleep(400 * 1000);
+        logmsg(1, "idevice_new(按UDID) 第 %d 次: %d", i + 1, err);
+        usleep(300 * 1000);
     }
-    if (err != 0 || !*dev) { logmsg(1, "idevice_new: %d（隧道/假usbmuxd未就位？）", err); return -1; }
+    if (err != 0 || !*dev) {
+        for (int i = 0; i < 4; i++) {
+            err = idevice_new_with_options(dev, NULL, LOOKUP_USBmux_NETWORK);
+            if (err == 0 && *dev) { logmsg(0, "按 UDID 查不到，已改用列表首个设备建连（第 %d 次）", i + 1); break; }
+            logmsg(1, "idevice_new(首个设备) 第 %d 次: %d", i + 1, err);
+            usleep(300 * 1000);
+        }
+    }
+    if (err != 0 || !*dev) {
+        logmsg(1, "idevice_new 最终失败: %d（隧道/假usbmuxd未就位？）", err);
+        dump_mux_devices();
+        return -1;
+    }
     err = lockdownd_client_new(*dev, ld, "Pallas");
     if (err != 0 || !*ld) { logmsg(1, "lockdown 建连: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
     char *session_id = NULL;

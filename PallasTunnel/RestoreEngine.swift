@@ -115,6 +115,7 @@ struct RestoreEngine {
             log("muxer 端口未就位：重连 LocalDevVPN 后重点 ①", true)
             return
         }
+        setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
         let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
             DispatchQueue.main.async { log(msg, err) }
         }
