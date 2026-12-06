@@ -1,5 +1,6 @@
 import SwiftUI
 import Darwin
+import PallasCore
 
 @main
 struct PallasTunnelApp: App {
