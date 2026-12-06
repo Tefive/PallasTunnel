@@ -1,23 +1,27 @@
 import Foundation
-
-// =============================================================================
-// 隧道探测层（MVP 第一阶段）
-//
-// 目标只有一个：证明「本机回环隧道 → lockdown → com.apple.mobilebackup2」这条链
-// 在真机上通。通了之后，电脑版那套部分备份恢复命令原样搬进来就是完整产品。
-//
-// ⚠️ 集成说明：minimuxer 是 Swift 包（SideStore/minimuxer, develop 分支），
-// 公开 API 以仓库 Sources/MinimuxerApi.swift 为准。下面标 TODO 的调用名
-// 以首次 CI 编译报错为准修正——这是脚手架，不是一次成型的代码。
-// =============================================================================
+import NetworkExtension
 
 #if canImport(Minimuxer)
 import Minimuxer
 #endif
+#if canImport(PallasCore)
+import PallasCore
+#endif
 
+/// 隧道层（定稿实现）：
+/// ⓪ 内置 VPN = 本工程 TunnelProv 扩展（源/目的对调回环，LocalDevVPN 同原理），
+///    按需连接：首次系统授权后，含重启在内系统自动拉起。
+/// ① minimuxer core.start → 假 usbmuxd(127.0.0.1:27015) + USBMUXD_SOCKET_ADDRESS 环境变量，
+///    同进程的 PallasCore（libimobiledevice C）自动走隧道。
 final class TunnelProbe {
 
     static let shared = TunnelProbe()
+
+    static let ifaceIP = "10.7.1.1/32"
+    static let peerIP = "10.7.0.1/32"
+    static let providerBundleID = "com.pallas.tunnel.tunnelprov"
+    static let ifaceKey = "TunnelIfaceIP"
+    static let peerKey = "TunnelPeerIP"
 
     /// 配对文件存放位置（SideStore 生态的 .mobiledevicepairing）
     var pairingPath: String {
@@ -40,71 +44,141 @@ final class TunnelProbe {
         try FileManager.default.copyItem(at: src, to: dst)
     }
 
-    /// 第零步：起内置 VPN（EMProxy，minimuxer 自带的预编译 WireGuard 回环服务器）
-    /// 不依赖 LocalDevVPN。需要签名的 App ID 具备 NetworkExtension（packet-tunnel）能力：
-    /// 巨魔签随便给；全能签/企业证书需卖家确认开了该能力，否则此步失败。
-    ///
-    /// 【定稿】配置为按需连接（NEOnDemandRuleConnect + isOnDemandEnabled=true）：
-    /// 首次点一下完成系统 VPN 授权，此后（含重启后）系统自动拉起隧道扩展，
-    /// 客户无感。⓪按钮仅首次授权时需要。
+    private func mainLog(_ log: @escaping (String, Bool) -> Void) -> (String, Bool) -> Void {
+        { msg, err in DispatchQueue.main.async { log(msg, err) } }
+    }
+
+    // MARK: - ⓪ 内置 VPN（按需连接）
+
     func startBuiltinVPN(log: @escaping (String, Bool) -> Void) {
-        #if canImport(Minimuxer)
-        // TODO(API): 以 MinimuxerApi.swift 为准。README 组合根给出 .emproxy 入口，
-        // 预期形态：启动 EMProxy 回环服务器 + 安装/启动 packet tunnel 配置。
-        // TODO(集成): NETunnelProviderManager 设 isOnDemandEnabled=true +
-        //             onDemandRules=[NEOnDemandRuleConnect()]，实现重启后自动就位。
-        log("TODO: EMProxy 内置 VPN 启动（待接口对齐，按需连接模式）", true)
-        #else
-        log("minimuxer 模块未链接（检查 SPM 依赖解析）", true)
-        #endif
+        let lg = mainLog(log)
+        NETunnelProviderManager.loadAllFromPreferences { managers, error in
+            if let error = error {
+                lg("读取 VPN 配置失败：\(error.localizedDescription)", true)
+                return
+            }
+            let m = managers?.first ?? NETunnelProviderManager()
+            let proto = NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = Self.providerBundleID
+            proto.serverAddress = "10.7.0.1"
+            proto.providerConfiguration = [
+                Self.ifaceKey: Self.ifaceIP,
+                Self.peerKey: Self.peerIP,
+            ]
+            m.protocolConfiguration = proto
+            m.localizedDescription = "Pallas Tunnel"
+            m.isEnabled = true
+            // 按需连接：首次授权后系统自动拉起（含重启后），客户无感
+            m.isOnDemandEnabled = true
+            m.onDemandRules = [NEOnDemandRuleConnect()]
+            m.saveToPreferences { err in
+                if let err = err {
+                    lg("保存 VPN 配置失败：\(err.localizedDescription)（证书需带 packet-tunnel 能力）", true)
+                    return
+                }
+                NETunnelProviderManager.loadAllFromPreferences { ms, _ in
+                    let mm = ms?.first ?? m
+                    do {
+                        try mm.connection.startVPNTunnel()
+                        lg("隧道启动中…首次会弹系统 VPN 授权，点「允许」", false)
+                    } catch {
+                        lg("startVPNTunnel：\(error.localizedDescription)", true)
+                    }
+                }
+            }
+        }
     }
 
-    /// 关闭隧道：停 VPN + 关按需连接，把 VPN 名额还给客户（加速器/真 VPN 要用）。
-    /// ④ 抹除监管完成后自动调用；界面也有手动按钮。删 App 时 iOS 会连配置一起清掉。
+    /// 关闭隧道：停 VPN + 关按需连接，把 VPN 名额还给客户。
     func stopTunnel(log: @escaping (String, Bool) -> Void) {
-        #if canImport(Minimuxer)
-        // TODO(API): NETunnelProviderManager stopVPNTunnel +
-        //            isOnDemandEnabled=false 保存配置；minimuxer .network 挂接解除
-        log("TODO: 隧道已请求关闭（待接口对齐）", false)
-        #else
-        log("minimuxer 模块未链接", true)
-        #endif
+        let lg = mainLog(log)
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            guard let managers = managers, !managers.isEmpty else {
+                lg("没有已保存的 VPN 配置", false)
+                return
+            }
+            for m in managers {
+                m.connection.stopVPNTunnel()
+                m.isOnDemandEnabled = false
+                m.saveToPreferences { _ in }
+            }
+            lg("隧道已关闭，按需连接已解除（VPN 名额已归还）", false)
+        }
     }
 
-    /// 第一步：起 minimuxer（.localVPN 模式，自动发现 utun 对端）
-    /// 前置条件：第零步的内置 VPN 已连接
+    // MARK: - ① 起 minimuxer
+
     func start(log: @escaping (String, Bool) -> Void) {
+        let lg = mainLog(log)
         #if canImport(Minimuxer)
-        // TODO(API): 以 MinimuxerApi.swift 为准。README 给出的组合根：
-        //   Minimuxer.shared(backend:) → .network（路径监控/端点挂接）
-        //   .emproxy（WireGuard 回环服务器）  .gateway（libimobiledevice 桥）
-        // 预期调用形态（待编译确认）：
-        //   let m = Minimuxer.shared(backend: .libimobiledevice)
-        //   try await m.network.attachLocalVPN()
-        log("minimuxer 模块已链接，开始挂接本机回环端点…", false)
-        log("TODO: 挂接调用待与 MinimuxerApi.swift 对齐（首次编译后修正）", true)
+        guard hasPairing else {
+            lg("尚未导入配对文件（先用安卓配对助手或电脑版导出工具）", true)
+            return
+        }
+        Task {
+            do {
+                let content = try String(contentsOfFile: pairingPath, encoding: .utf8)
+                let m = Minimuxer.shared
+                m.set(MinimuxerParams(backend: .libimobiledevice))
+                await m.core.bindConnectionConfig(ConnectionConfigBinding(
+                    setTunnelIfaceIp: { _ in },
+                    setTunnelPeerIp: { _ in },
+                    setTunnelPeerSubnetMask: { _ in },
+                    setTunnelPeerReachable: { _ in },
+                    setTunnelIfaceSubnetMask: { _ in },
+                    getRemoteServerIp: { "" },
+                    setRemoteReachable: { _ in },
+                    getOverrideTunnelPeerIp: { "10.7.0.1" },
+                    setOverrideTunnelPeerReachable: { _ in },
+                    getConnectionMode: { .localVPN }
+                ))
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
+                try await m.core.start(pairingFile: content, mountPath: docs)
+                lg("minimuxer 已启动（假 usbmuxd 就位，C 库自动走隧道）", false)
+
+                let udid = try await m.core.fetchUDID()
+                RestoreEngine.udid = udid
+                lg("设备 UDID：\(udid)", false)
+
+                var ld: [String: String] = [:]
+                for key in ["ProductType", "ProductVersion", "HardwareModel", "BuildVersion",
+                            "DeviceName", "SerialNumber", "UniqueDeviceID", "UniqueChipID"] {
+                    if let v = try? await m.gateway.getLockdownValue(key: key) { ld[key] = v }
+                }
+                RestoreEngine.lockdown = ld
+                lg("Lockdown 信息 \(ld.count) 项已取（Manifest 用）", false)
+                lg("注意：minimuxer 要求 Wi-Fi 接口在线（设置里 Wi-Fi 开着即可）", false)
+            } catch {
+                lg("minimuxer 启动失败：\(error)", true)
+            }
+        }
         #else
-        log("minimuxer 模块未链接（检查 SPM 依赖解析）", true)
+        lg("minimuxer 模块未链接（检查 SPM 依赖解析）", true)
         #endif
     }
 
-    /// 第二步：探测备份服务能不能开
-    /// 等价于电脑版日志里那行 Started "com.apple.mobilebackup2"
+    // MARK: - ② 探测备份服务
+
     func probeBackupService(log: @escaping (String, Bool) -> Void) {
-        #if canImport(Minimuxer)
-        // TODO(API): 走 DeviceGateway 的 libimobiledevice 后端：
-        //   idevice_new → lockdownd_client_new_with_handshake
-        //   → lockdownd_start_service("com.apple.mobilebackup2")
-        // 若包内未暴露该 C 接口，则在 DeviceGateway 里加一个薄封装（开源可改）。
-        log("TODO: lockdown 握手 + 启动 mobilebackup2（待接口对齐）", true)
+        let lg = mainLog(log)
+        #if canImport(PallasCore)
+        guard let udid = RestoreEngine.udid else {
+            lg("先点「启动隧道」拿到 UDID", true)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            if PallasBridge.probe(udid: udid, log: lg) {
+                lg("探测通过：可以执行写入", false)
+            }
+        }
         #else
-        log("minimuxer 模块未链接", true)
+        lg("PallasCore 模块未链接", true)
         #endif
     }
 
-    /// 第三步（验证通过后启用）：把 IsSupervised=YES 当部分备份恢复进设备
-    /// 协议对话与电脑版 idevicebackup2 完全一致，文件内容复用 Supervise.swift 的构造
+    // MARK: - ③ 写入（界面四步按钮走 RestoreEngine，这里保留单步入口）
+
     func writeSupervised(log: @escaping (String, Bool) -> Void) {
-        log("TODO: 部分备份恢复（第二阶段，先过探测）", true)
+        RestoreEngine.run(RestoreEngine.superviseFiles(), label: "① 开启监管", log: log)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import PallasCore
 
 /// 四步写入清单 + 恢复会话：与电脑版 supervise_files / channel_files / revert_files 一字不差。
 /// 传输层走隧道里的 com.apple.mobilebackup2（等价电脑版 WINidevicebackup2.exe restore --system --skip-apps）。
@@ -11,6 +12,10 @@ struct RestoreEngine {
 
     typealias File = BackupBuilder.File
     typealias Log = (String, Bool) -> Void
+
+    /// 由 TunnelProbe.start 经隧道填入
+    static var udid: String?
+    static var lockdown: [String: String]?
 
     // MARK: - ① 开启监管（不写延迟、不写通道）
 
@@ -89,34 +94,28 @@ struct RestoreEngine {
         }
     }
 
-    /// 设备信息（Manifest.plist 的 Lockdown 字典）。
-    /// 本机 sysctl 能拿到的先填；序列号/UDID 等需经隧道 lockdown GetValue（TODO 对齐后补全）。
+    /// 设备信息（Manifest.plist 的 Lockdown 字典）：优先用经隧道取回的真值。
     private static func lockdownInfo() -> [String: String] {
-        var d: [String: String] = [
+        if let ld = lockdown, !ld.isEmpty { return ld }
+        return [
             "ProductType": DeviceInfo.productType,
             "ProductVersion": DeviceInfo.osVersion,
             "HardwareModel": DeviceInfo.hardwareModel,
         ]
-        // TODO(API): 经 minimuxer gateway 的 lockdown GetValue 补
-        // BuildVersion / DeviceName / SerialNumber / UniqueDeviceID / UniqueChipID
-        return d
     }
 
     /// mobilebackup2 恢复对话（等价 idevicebackup2 restore --system --skip-apps）。
-    ///
-    /// 实现路线（按优先级）：
-    /// A. minimuxer 的 DeviceGateway 内嵌 libimobiledevice（C），其中就有 mobilebackup2.c——
-    ///    若包已暴露该接口，直接调；
-    /// B. 未暴露则在 DeviceGateway 加薄封装（开源可改），把 idevicebackup2.c 的 do_restore
-    ///    流程编进来，连接绑定到隧道提供的 lockdown 服务端口。
-    /// 对话要点：DLMessageVersionExchange(300) → DeviceReady → Restore 请求 →
-    ///    设备索要 Manifest/Info/Status/数据文件 → 逐件上传 → RestoreResult。
+    /// 电脑版每次 restore 后都等设备重启（_reboot_wait），这里保持一致：reboot=true。
     private static func restoreSession(dir: URL, label: String, log: @escaping Log) {
-        #if canImport(Minimuxer)
-        // TODO(API): 以 DeviceGateway 实际暴露的接口为准（首轮编译后对齐）
-        log("TODO: \(label) 恢复会话待接 mobilebackup2 接口（备份目录已就绪）", true)
-        #else
-        log("minimuxer 模块未链接", true)
-        #endif
+        guard let udid = udid else {
+            log("UDID 未取到：先点「启动隧道」", true)
+            return
+        }
+        let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
+            DispatchQueue.main.async { log(msg, err) }
+        }
+        if rc != 0 {
+            log("\(label) 恢复会话返回码 \(rc)", true)
+        }
     }
 }

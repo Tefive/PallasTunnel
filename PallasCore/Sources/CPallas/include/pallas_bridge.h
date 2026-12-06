@@ -1,0 +1,28 @@
+#ifndef PALLAS_BRIDGE_H
+#define PALLAS_BRIDGE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// 日志回调：is_err != 0 表示错误行。
+typedef void (*pallas_log_cb)(const char *msg, int is_err);
+
+/// 探测：idevice → lockdown 握手 → 启动 com.apple.mobilebackup2。
+/// 返回 0 成功，非 0 失败码。
+int pallas_probe(const char *udid, pallas_log_cb cb);
+
+/// 取 lockdown 值（malloc 字符串，调用方 free）。返回 0 成功。
+int pallas_lockdown_value(const char *udid, const char *key, char **out);
+
+/// 部分备份恢复（等价 idevicebackup2 restore --system --skip-apps）。
+/// reboot != 0 时恢复后设备自动重启。返回 0 成功。
+int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

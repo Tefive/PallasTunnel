@@ -1,0 +1,448 @@
+/* Pallas 恢复会话：libimobiledevice mobilebackup2 对话的 C 移植。
+ * 对话流程与 libimobiledevice tools/idevicebackup2.c 的 do_restore 一致：
+ *   version_exchange → send_request("Restore") → DLMessage* 循环 → ProcessMessage。
+ * 连接经同进程 minimuxer 设置的 USBMUXD_SOCKET_ADDRESS 假 usbmuxd 走回环隧道。
+ * 枚举一律按 int 声明（C 枚举 ABI 即 int），避免依赖头文件。
+ */
+#include "pallas_bridge.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
+typedef struct idevice_int *idevice_t;
+typedef struct lockdownd_client_int *lockdownd_client_t;
+typedef struct lockdownd_service_descriptor_int *lockdownd_service_descriptor_t;
+typedef struct mobilebackup2_client_int *mobilebackup2_client_t;
+typedef struct afc_client_int *afc_client_t;
+typedef struct plist_st *plist_t;
+
+/* idevice / lockdown */
+int idevice_new_with_options(idevice_t *device, const char *udid, int options);
+void idevice_free(idevice_t device);
+int lockdownd_client_new_with_handshake(idevice_t device, lockdownd_client_t *client, const char *label);
+void lockdownd_client_free(lockdownd_client_t client);
+int lockdownd_start_service(lockdownd_client_t client, const char *identifier, lockdownd_service_descriptor_t *service);
+void lockdownd_service_descriptor_free(lockdownd_service_descriptor_t service);
+int lockdownd_get_value(lockdownd_client_t client, const char *domain, const char *key, plist_t *value);
+
+/* mobilebackup2 */
+int mobilebackup2_client_new(idevice_t device, lockdownd_service_descriptor_t service, mobilebackup2_client_t *client);
+void mobilebackup2_client_free(mobilebackup2_client_t client);
+int mobilebackup2_version_exchange(mobilebackup2_client_t client, double local_versions[], char count, double *remote_version);
+int mobilebackup2_send_request(mobilebackup2_client_t client, const char *request, const char *target_identifier, const char *source_identifier, plist_t options);
+int mobilebackup2_receive_message(mobilebackup2_client_t client, plist_t *message, char **dlmessage);
+int mobilebackup2_send_raw(mobilebackup2_client_t client, const char *data, uint32_t length, uint32_t *bytes);
+int mobilebackup2_receive_raw(mobilebackup2_client_t client, char *data, uint32_t length, uint32_t *bytes);
+int mobilebackup2_send_status_response(mobilebackup2_client_t client, int status_code, const char *status_message, plist_t status_dict);
+
+/* afc（仅同步锁，best-effort） */
+int afc_client_new(idevice_t device, lockdownd_service_descriptor_t service, afc_client_t *client);
+void afc_client_free(afc_client_t client);
+int afc_file_open(afc_client_t client, const char *filename, int filemode, uint64_t *handle);
+int afc_file_lock(afc_client_t client, uint64_t handle, int operation);
+int afc_file_close(afc_client_t client, uint64_t handle);
+
+/* plist */
+plist_t plist_new_dict(void);
+plist_t plist_new_array(void);
+plist_t plist_new_string(const char *val);
+plist_t plist_new_bool(int val);
+plist_t plist_new_uint(uint64_t val);
+void plist_dict_set_item(plist_t node, const char *key, plist_t item);
+void plist_array_append_item(plist_t node, plist_t item);
+plist_t plist_array_get_item(plist_t node, uint32_t n);
+uint32_t plist_array_get_size(plist_t node);
+plist_t plist_dict_get_item(plist_t node, const char *key);
+void plist_get_string_val(plist_t node, char **val);
+void plist_get_uint_val(plist_t node, uint64_t *val);
+void plist_free(plist_t node);
+typedef void *plist_dict_iter;
+void plist_dict_new_iter(plist_t node, plist_dict_iter *iter);
+void plist_dict_next_item(plist_t node, plist_dict_iter iter, char **key, plist_t *val);
+
+#define LOOKUP_USBmux_NETWORK 3   /* IDEVICE_LOOKUP_USBMUX | IDEVICE_LOOKUP_NETWORK */
+#define CODE_SUCCESS   0x00
+#define CODE_ERROR_LOCAL 0x06
+#define CODE_ERROR_REMOTE 0x0b
+#define CODE_FILE_DATA 0x0c
+
+static pallas_log_cb g_cb;
+static void logmsg(int err, const char *fmt, ...) {
+    if (!g_cb) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    g_cb(buf, err);
+}
+
+static void be32(uint32_t v, char out[4]) {
+    uint32_t n = htonl(v);
+    memcpy(out, &n, 4);
+}
+static uint32_t rd32(const char *p) {
+    uint32_t n;
+    memcpy(&n, p, 4);
+    return ntohl(n);
+}
+
+static int send_all(mobilebackup2_client_t mb2, const char *data, uint32_t len) {
+    uint32_t sent = 0;
+    int err = mobilebackup2_send_raw(mb2, data, len, &sent);
+    return (err == 0 && sent == len) ? 0 : -1;
+}
+
+/* 打开设备连接 + lockdown 握手 */
+static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld) {
+    int err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
+    if (err != 0 || !*dev) { logmsg(1, "idevice_new: %d（隧道/假usbmuxd未就位？）", err); return -1; }
+    err = lockdownd_client_new_with_handshake(*dev, ld, "Pallas");
+    if (err != 0 || !*ld) { logmsg(1, "lockdown 握手: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
+    return 0;
+}
+
+int pallas_lockdown_value(const char *udid, const char *key, char **out) {
+    *out = NULL;
+    idevice_t dev = NULL; lockdownd_client_t ld = NULL;
+    if (open_device(udid, &dev, &ld) != 0) return -1;
+    plist_t val = NULL;
+    int err = lockdownd_get_value(ld, NULL, key, &val);
+    int rc = -1;
+    if (err == 0 && val) {
+        char *s = NULL;
+        plist_get_string_val(val, &s);
+        if (s) { *out = s; rc = 0; }
+        plist_free(val);
+    }
+    lockdownd_client_free(ld); idevice_free(dev);
+    return rc;
+}
+
+int pallas_probe(const char *udid, pallas_log_cb cb) {
+    g_cb = cb;
+    idevice_t dev = NULL; lockdownd_client_t ld = NULL;
+    if (open_device(udid, &dev, &ld) != 0) return -1;
+    lockdownd_service_descriptor_t svc = NULL;
+    int err = lockdownd_start_service(ld, "com.apple.mobilebackup2", &svc);
+    if (err != 0 || !svc) {
+        logmsg(1, "启动 mobilebackup2: %d", err);
+        lockdownd_client_free(ld); idevice_free(dev);
+        return -1;
+    }
+    logmsg(0, "Started \"com.apple.mobilebackup2\"（与电脑版日志同款）");
+    lockdownd_service_descriptor_free(svc);
+    lockdownd_client_free(ld); idevice_free(dev);
+    return 0;
+}
+
+/* 发送单个备份文件：be32(pathlen)+path → 分块 be32(len+1)+0x0C+data → be32(1)+0x00 */
+static int send_file(mobilebackup2_client_t mb2, const char *dir, const char *rel, int *multi_err) {
+    char hdr[5];
+    uint32_t pathlen = (uint32_t)strlen(rel);
+    be32(pathlen, hdr);
+    if (send_all(mb2, hdr, 4) != 0) return -1;
+    if (send_all(mb2, rel, pathlen) != 0) return -1;
+
+    char path[2048];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        const char *desc = strerror(errno);
+        uint32_t n = (uint32_t)strlen(desc);
+        be32(n + 1, hdr); hdr[4] = CODE_ERROR_LOCAL;
+        send_all(mb2, hdr, 5);
+        send_all(mb2, desc, n);
+        logmsg(1, "缺文件: %s", rel);
+        *multi_err = 1;
+        return 0;
+    }
+    fseek(f, 0, SEEK_END); long total = ftell(f); fseek(f, 0, SEEK_SET);
+    char buf[32768];
+    long sent = 0;
+    while (sent < total) {
+        uint32_t chunk = (uint32_t)((total - sent) < (long)sizeof(buf) ? (total - sent) : (long)sizeof(buf));
+        size_t r = fread(buf, 1, chunk, f);
+        if (r == 0) break;
+        be32((uint32_t)r + 1, hdr); hdr[4] = CODE_FILE_DATA;
+        if (send_all(mb2, hdr, 5) != 0) { fclose(f); return -1; }
+        if (send_all(mb2, buf, (uint32_t)r) != 0) { fclose(f); return -1; }
+        sent += (long)r;
+    }
+    fclose(f);
+    be32(1, hdr); hdr[4] = CODE_SUCCESS;
+    if (send_all(mb2, hdr, 5) != 0) return -1;
+    logmsg(0, "→ %s（%ld 字节）", rel, total);
+    return 0;
+}
+
+static void handle_send_files(mobilebackup2_client_t mb2, plist_t message, const char *dir) {
+    plist_t files = plist_array_get_item(message, 1);
+    uint32_t cnt = files ? plist_array_get_size(files) : 0;
+    int multi = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        plist_t item = plist_array_get_item(files, i);
+        char *rel = NULL;
+        plist_get_string_val(item, &rel);
+        if (!rel) continue;
+        int rc = send_file(mb2, dir, rel, &multi);
+        free(rel);
+        if (rc != 0) break;
+    }
+    char zero[4] = {0, 0, 0, 0};
+    send_all(mb2, zero, 4);
+    plist_t empty = plist_new_dict();
+    mobilebackup2_send_status_response(mb2, multi ? -13 : 0, multi ? "Multi status" : NULL, empty);
+    plist_free(empty);
+}
+
+/* 接收设备上传的文件（Status.plist 等） */
+static void handle_receive_files(mobilebackup2_client_t mb2, plist_t message, const char *dir) {
+    char buf[32768];
+    uint32_t r = 0, nlen = 0;
+    char code = 0;
+    for (;;) {
+        if (mobilebackup2_receive_raw(mb2, buf, 4, &r) != 0 || r != 4) break;
+        nlen = rd32(buf);
+        if (nlen == 0) break;
+        if (nlen > 4096) break;
+        char *dname = malloc(nlen + 1);
+        if (mobilebackup2_receive_raw(mb2, dname, nlen, &r) != 0) { free(dname); break; }
+        dname[r] = 0;
+        if (mobilebackup2_receive_raw(mb2, buf, 4, &r) != 0 || r != 4) { free(dname); break; }
+        nlen = rd32(buf);
+        if (nlen == 0 || nlen > 4096) { free(dname); break; }
+        char *fname = malloc(nlen + 1);
+        if (mobilebackup2_receive_raw(mb2, fname, nlen, &r) != 0) { free(dname); free(fname); break; }
+        fname[r] = 0;
+
+        char path[2048];
+        snprintf(path, sizeof(path), "%s/%s", dir, fname);
+        FILE *f = fopen(path, "wb");
+        for (;;) {
+            if (mobilebackup2_receive_raw(mb2, buf, 4, &r) != 0 || r != 4) break;
+            nlen = rd32(buf);
+            if (nlen == 0) break;
+            if (mobilebackup2_receive_raw(mb2, &code, 1, &r) != 0 || r != 1) break;
+            if (code == CODE_FILE_DATA && f) {
+                uint32_t left = nlen - 1;
+                while (left > 0) {
+                    uint32_t want = left < sizeof(buf) ? left : (uint32_t)sizeof(buf);
+                    if (mobilebackup2_receive_raw(mb2, buf, want, &r) != 0 || r == 0) break;
+                    fwrite(buf, 1, r, f);
+                    left -= r;
+                }
+            } else if (code == CODE_ERROR_REMOTE) {
+                uint32_t left = nlen - 1;
+                while (left > 0) {
+                    uint32_t want = left < sizeof(buf) ? left : (uint32_t)sizeof(buf);
+                    if (mobilebackup2_receive_raw(mb2, buf, want, &r) != 0 || r == 0) break;
+                    left -= r;
+                }
+            } else break;
+        }
+        if (f) fclose(f);
+        logmsg(0, "← %s", fname);
+        free(dname); free(fname);
+        if (nlen == 0) break;
+    }
+    plist_t empty = plist_new_dict();
+    mobilebackup2_send_status_response(mb2, 0, NULL, empty);
+    plist_free(empty);
+}
+
+static void mkdirs(const char *path) {
+    char tmp[2048];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    }
+    mkdir(tmp, 0755);
+}
+
+static void status_ok(mobilebackup2_client_t mb2) {
+    plist_t empty = plist_new_dict();
+    mobilebackup2_send_status_response(mb2, 0, NULL, empty);
+    plist_free(empty);
+}
+
+int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb) {
+    g_cb = cb;
+    idevice_t dev = NULL; lockdownd_client_t ld = NULL;
+    if (open_device(udid, &dev, &ld) != 0) return -1;
+
+    /* AFC 同步锁（best-effort，与电脑版一致） */
+    lockdownd_service_descriptor_t afcsvc = NULL;
+    if (lockdownd_start_service(ld, "com.apple.afc", &afcsvc) == 0 && afcsvc) {
+        afc_client_t afc = NULL;
+        if (afc_client_new(dev, afcsvc, &afc) == 0 && afc) {
+            uint64_t handle = 0;
+            if (afc_file_open(afc, "/com.apple.itunes.lock_sync", 2, &handle) == 0 && handle) {
+                afc_file_lock(afc, handle, 2);
+                afc_file_close(afc, handle);
+            }
+            afc_client_free(afc);
+        }
+        lockdownd_service_descriptor_free(afcsvc);
+    }
+
+    lockdownd_service_descriptor_t svc = NULL;
+    int err = lockdownd_start_service(ld, "com.apple.mobilebackup2", &svc);
+    if (err != 0 || !svc) {
+        logmsg(1, "启动 mobilebackup2: %d", err);
+        lockdownd_client_free(ld); idevice_free(dev);
+        return -1;
+    }
+    mobilebackup2_client_t mb2 = NULL;
+    err = mobilebackup2_client_new(dev, svc, &mb2);
+    lockdownd_service_descriptor_free(svc);
+    if (err != 0 || !mb2) {
+        logmsg(1, "mobilebackup2_client_new: %d", err);
+        lockdownd_client_free(ld); idevice_free(dev);
+        return -1;
+    }
+
+    double versions[2] = {2.0, 2.1};
+    double remote = 0;
+    err = mobilebackup2_version_exchange(mb2, versions, 2, &remote);
+    if (err != 0) {
+        logmsg(1, "版本交换: %d", err);
+        mobilebackup2_client_free(mb2); lockdownd_client_free(ld); idevice_free(dev);
+        return -1;
+    }
+    logmsg(0, "协议版本 %.1f", remote);
+
+    plist_t opts = plist_new_dict();
+    plist_dict_set_item(opts, "RestoreSystemFiles", plist_new_bool(1));
+    plist_dict_set_item(opts, "RestoreShouldReboot", plist_new_bool(reboot ? 1 : 0));
+    plist_dict_set_item(opts, "RestoreDontCopyBackup", plist_new_bool(1));
+    plist_dict_set_item(opts, "RestorePreserveSettings", plist_new_bool(1));
+    plist_dict_set_item(opts, "RemoveItemsNotRestored", plist_new_bool(0));
+    err = mobilebackup2_send_request(mb2, "Restore", udid, udid, opts);
+    plist_free(opts);
+    if (err != 0) {
+        logmsg(1, "Restore 请求被拒: %d", err);
+        mobilebackup2_client_free(mb2); lockdownd_client_free(ld); idevice_free(dev);
+        return -1;
+    }
+    logmsg(0, "Restore 请求已受理，进入文件对话…");
+
+    int operation_ok = 0;
+    int result_code = -1;
+    int timeouts = 0;
+    for (;;) {
+        plist_t message = NULL;
+        char *dlmsg = NULL;
+        err = mobilebackup2_receive_message(mb2, &message, &dlmsg);
+        if (err == -4 /* MOBILEBACKUP2_E_RECEIVE_TIMEOUT */) {
+            if (++timeouts > 60) { logmsg(1, "设备长时间无响应"); break; }
+            continue;
+        }
+        if (err != 0) { logmsg(1, "receive_message: %d", err); break; }
+        timeouts = 0;
+        if (!dlmsg) { if (message) plist_free(message); break; }
+
+        if (!strcmp(dlmsg, "DLMessageDownloadFiles")) {
+            handle_send_files(mb2, message, backup_dir);
+        } else if (!strcmp(dlmsg, "DLMessageUploadFiles")) {
+            handle_receive_files(mb2, message, backup_dir);
+        } else if (!strcmp(dlmsg, "DLMessageGetFreeDiskSpace")) {
+            struct statvfs fs;
+            uint64_t freeb = 0;
+            if (statvfs(backup_dir, &fs) == 0) freeb = (uint64_t)fs.f_bavail * fs.f_frsize;
+            plist_t n = plist_new_uint(freeb);
+            mobilebackup2_send_status_response(mb2, 0, NULL, n);
+            plist_free(n);
+        } else if (!strcmp(dlmsg, "DLMessageCreateDirectory")) {
+            char *p = NULL;
+            plist_get_string_val(plist_array_get_item(message, 1), &p);
+            if (p) {
+                char full[2048];
+                snprintf(full, sizeof(full), "%s/%s", backup_dir, p);
+                mkdirs(full);
+                free(p);
+            }
+            status_ok(mb2);
+        } else if (!strcmp(dlmsg, "DLMessageMoveFiles") || !strcmp(dlmsg, "DLMessageMoveItems")) {
+            plist_t moves = plist_array_get_item(message, 1);
+            plist_dict_iter it = NULL;
+            plist_dict_new_iter(moves, &it);
+            char *key = NULL; plist_t val = NULL;
+            if (it) {
+                do {
+                    plist_dict_next_item(moves, it, &key, &val);
+                    if (key && val) {
+                        char *dst = NULL;
+                        plist_get_string_val(val, &dst);
+                        if (dst) {
+                            char oldp[2048], newp[2048];
+                            snprintf(oldp, sizeof(oldp), "%s/%s", backup_dir, key);
+                            snprintf(newp, sizeof(newp), "%s/%s", backup_dir, dst);
+                            rename(oldp, newp);
+                            free(dst);
+                        }
+                    }
+                    free(key); key = NULL;
+                } while (val);
+                free(it);
+            }
+            status_ok(mb2);
+        } else if (!strcmp(dlmsg, "DLMessageRemoveFiles") || !strcmp(dlmsg, "DLMessageRemoveItems")) {
+            plist_t removes = plist_array_get_item(message, 1);
+            uint32_t cnt = removes ? plist_array_get_size(removes) : 0;
+            for (uint32_t i = 0; i < cnt; i++) {
+                char *p = NULL;
+                plist_get_string_val(plist_array_get_item(removes, i), &p);
+                if (p) {
+                    char full[2048];
+                    snprintf(full, sizeof(full), "%s/%s", backup_dir, p);
+                    remove(full);
+                    free(p);
+                }
+            }
+            status_ok(mb2);
+        } else if (!strcmp(dlmsg, "DLMessageDisconnect")) {
+            free(dlmsg); if (message) plist_free(message);
+            break;
+        } else if (!strcmp(dlmsg, "DLMessageProcessMessage")) {
+            plist_t dict = plist_array_get_item(message, 1);
+            plist_t ec = plist_dict_get_item(dict, "ErrorCode");
+            uint64_t code = 0;
+            if (ec) plist_get_uint_val(ec, &code);
+            if (code == 0) { operation_ok = 1; result_code = 0; }
+            else {
+                result_code = -(int)code;
+                char *desc = NULL;
+                plist_get_string_val(plist_dict_get_item(dict, "ErrorDescription"), &desc);
+                logmsg(1, "设备返回 ErrorCode %llu: %s", (unsigned long long)code, desc ? desc : "(未知)");
+                free(desc);
+            }
+            free(dlmsg); if (message) plist_free(message);
+            break;
+        } else {
+            logmsg(0, "未处理消息 %s（回 -1）", dlmsg);
+            plist_t empty = plist_new_dict();
+            mobilebackup2_send_status_response(mb2, -1, "Operation not supported", empty);
+            plist_free(empty);
+        }
+        free(dlmsg);
+        if (message) plist_free(message);
+    }
+
+    mobilebackup2_client_free(mb2);
+    lockdownd_client_free(ld);
+    idevice_free(dev);
+    if (operation_ok) {
+        logmsg(0, reboot ? "Restore Successful，设备将自动重启" : "Restore Successful");
+        return 0;
+    }
+    logmsg(1, "Restore Failed（%d）", result_code);
+    return result_code ? result_code : -1;
+}

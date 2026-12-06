@@ -8,6 +8,8 @@ options:
 packages:
   minimuxer:
     path: vendor/minimuxer
+  PallasCore:
+    path: PallasCore
 
 settings:
   base:
@@ -26,10 +28,29 @@ targets:
     dependencies:
       - package: minimuxer
         product: Minimuxer
+      - package: PallasCore
+        product: PallasCore
+      - target: TunnelProv
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pallas.tunnel
         INFOPLIST_FILE: PallasTunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PallasTunnel/PallasTunnel.entitlements
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+
+  TunnelProv:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TunnelProv
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pallas.tunnel.tunnelprov
+        INFOPLIST_FILE: TunnelProv/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TunnelProv/TunnelProv.entitlements
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SKIP_INSTALL: YES
         TARGETED_DEVICE_FAMILY: "1,2"
