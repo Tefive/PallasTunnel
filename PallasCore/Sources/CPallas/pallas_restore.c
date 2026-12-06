@@ -27,7 +27,8 @@ typedef struct plist_st *plist_t;
 int idevice_new_with_options(idevice_t *device, const char *udid, int options);
 void idevice_free(idevice_t device);
 void idevice_set_debug_level(int level);
-void usbmuxd_set_debug_level(int level);
+/* 二进制包未导出该符号（第 19 轮链接实测）：weak_import + 运行时判空，缺则跳过 */
+__attribute__((weak_import)) void usbmuxd_set_debug_level(int level);
 int lockdownd_client_new_with_handshake(idevice_t device, lockdownd_client_t *client, const char *label);
 void lockdownd_client_free(lockdownd_client_t client);
 int lockdownd_start_service(lockdownd_client_t client, const char *identifier, lockdownd_service_descriptor_t *service);
@@ -453,7 +454,12 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
 }
 
 int pallas_enable_debug(void) {
+    int mask = 0;
     idevice_set_debug_level(1);
-    usbmuxd_set_debug_level(1);
-    return 1;
+    mask |= 1;
+    if (usbmuxd_set_debug_level) {
+        usbmuxd_set_debug_level(1);
+        mask |= 2;
+    }
+    return mask;
 }

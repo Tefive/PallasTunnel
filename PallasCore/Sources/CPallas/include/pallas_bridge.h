@@ -22,7 +22,7 @@ int pallas_lockdown_value(const char *udid, const char *key, char **out);
 int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb, void *ctx);
 
 /// v0.1.7：真调用 C 库调试开关（链接期保留符号；dlsym 因 dead-strip 取不到）。
-/// 返回 1 表示已开启。调试输出走 stderr → pallas.log。
+/// 返回位掩码：1=idevice 已开，2=usbmuxd 已开（该符号二进制包可能未导出，weak 判空）。
 int pallas_enable_debug(void);
 
 #ifdef __cplusplus

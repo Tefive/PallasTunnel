@@ -272,7 +272,7 @@ final class TunnelProbe {
                 setenv("USBMUXD_DEBUG", "1", 1)
                 // v0.1.7：调试开关改由 CPallas 真调用（dlsym 因 dead-strip 取不到符号）
                 #if canImport(PallasCore)
-                lg("C 库调试开关：\(PallasBridge.enableDebug() == 1 ? "已开启" : "失败")", false)
+                lg("C 库调试开关：mask=\(PallasBridge.enableDebug())（1=idevice 2=usbmuxd 3=两者）", false)
                 #endif
                 lg("回环回声探针：\(Self.loopbackEchoTest())", false)
                 lg("lockdown 空闲探针：\(Self.lockdownIdleProbe())", false)
