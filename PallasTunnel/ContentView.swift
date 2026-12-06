@@ -83,7 +83,12 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("PALLAS").font(.system(size: 12, weight: .bold)).foregroundColor(accent)
+            HStack {
+                Text("PALLAS").font(.system(size: 12, weight: .bold)).foregroundColor(accent)
+                Spacer()
+                Text("v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"))")
+                    .font(.system(size: 11, design: .monospaced)).foregroundColor(sub)
+            }
             Text("延迟更新 · 手机版").font(.system(size: 24, weight: .bold)).foregroundColor(fg)
             Text("本机隧道冒充 USB · 备份恢复与电脑版同一套").font(.system(size: 12)).foregroundColor(sub)
         }.padding(.top, 6)
