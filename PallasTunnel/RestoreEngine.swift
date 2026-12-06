@@ -111,11 +111,12 @@ struct RestoreEngine {
             log("UDID 未取到：先点「① 起 muxer」", true)
             return
         }
-        guard TunnelProbe.muxerPortUp() else {
-            log("muxer 端口未就位：重连 LocalDevVPN 后重点 ①", true)
+        // v0.2.8：写入也不再依赖假 usbmuxd（C 侧自造网络设备直连 10.7.0.1:62078）
+        guard TunnelProbe.shared.tunnelUp() else {
+            log("未检测到隧道：先连 LocalDevVPN，再跑 ①/②", true)
             return
         }
-        setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
+        setenv("PALLAS_PEER_IP", "10.7.0.1", 1)
         let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
             DispatchQueue.main.async { log(msg, err) }
         }

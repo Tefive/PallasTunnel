@@ -200,35 +200,75 @@ static void dump_mux_devices(void) {
     free(buf); close(s);
 }
 
+/* ---- v0.2.8：自造网络 idevice，绕开 libusbmuxd 的设备列表解析 ----
+ * 实测结论：我们的 ListDevices 回包是 XML，`<integer>` 被 libplist 解析成 PLIST_INT，
+ * 而 device_info_from_plist() 只认 PLIST_UINT → handle 恒为 0 → usbmuxd_get_device()
+ * 用 "handle > 0" 判断列表结束 → 整表被判空 → 返回 -ENODEV → idevice_new 的 -3。
+ * 因此不再走设备列表：按库内 struct idevice_private 的 ABI 造设备对象，
+ * 让它走 idevice_connect() 的 CONNECTION_NETWORK 分支直连隧道对端 lockdown 口。 */
+struct pallas_idevice { char *udid; uint32_t mux_id; int conn_type; void *conn_data; int version; };
+
+static idevice_t pallas_make_net_device(const char *udid, const char *ip) {
+    struct pallas_idevice *d = (struct pallas_idevice *)calloc(1, sizeof(struct pallas_idevice));
+    if (!d) return NULL;
+    d->udid = strdup((udid && udid[0]) ? udid : "00008101-001630C63628001E");
+    d->mux_id = 1;
+    d->conn_type = 2;                     /* CONNECTION_NETWORK */
+    d->version = 0;
+    unsigned char *sa = (unsigned char *)calloc(1, 16);  /* 库只读前 16 字节 */
+    if (!sa || !d->udid) { free(sa); free(d->udid); free(d); return NULL; }
+    sa[0] = 16;                            /* sin_len */
+    sa[1] = AF_INET;                       /* 库按 conn_data[1] == 0x02 判 AF_INET */
+    struct in_addr a;
+    if (inet_pton(AF_INET, ip, &a) != 1) { free(sa); free(d->udid); free(d); return NULL; }
+    memcpy(sa + 4, &a, 4);                 /* 端口由 idevice_connect(dev, port) 填 */
+    d->conn_data = sa;
+    return (idevice_t)d;
+}
+
 static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld) {
-    /* -3 = 设备列表里没设备。两段兜底：
-     *   ① 按 UDID 查 3 次（假 usbmuxd 刚就位时可能短暂为空）
-     *   ② 仍失败则按“列表第一个设备”查 4 次（UDID 匹配不上时也能连）
-     *   ③ 全失败就把列表原文打进日志，作为下一轮的直接证据 */
     int err = -3;
+    *dev = NULL; *ld = NULL;
     const char *envaddr = getenv("USBMUXD_SOCKET_ADDRESS");
     logmsg(0, "C 侧 USBMUXD_SOCKET_ADDRESS=%s", envaddr ? envaddr : "(空)");
-    dump_mux_devices();   /* v0.2.5：先取证，再建连 */
+
+    /* 首选：直连隧道对端 lockdown 口，完全不查设备列表 */
+    const char *peer = getenv("PALLAS_PEER_IP");
+    if (!peer || !peer[0]) peer = "10.7.0.1";
     for (int i = 0; i < 3; i++) {
-        err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
-        if (err == 0 && *dev) break;
-        logmsg(1, "idevice_new(按UDID) 第 %d 次: %d", i + 1, err);
-        usleep(300 * 1000);
+        idevice_t d = pallas_make_net_device(udid, peer);
+        if (!d) { logmsg(1, "自造网络设备失败（内存/地址解析）"); break; }
+        err = lockdownd_client_new(d, ld, "Pallas");
+        if (err == 0 && *ld) { *dev = d; logmsg(0, "已直连 %s:62078（第 %d 次）", peer, i + 1); break; }
+        logmsg(1, "直连 lockdown 第 %d 次: %d", i + 1, err);
+        idevice_free(d);
+        usleep(500 * 1000);
     }
-    if (err != 0 || !*dev) {
-        for (int i = 0; i < 4; i++) {
-            err = idevice_new_with_options(dev, NULL, LOOKUP_USBmux_NETWORK);
-            if (err == 0 && *dev) { logmsg(0, "按 UDID 查不到，已改用列表首个设备建连（第 %d 次）", i + 1); break; }
-            logmsg(1, "idevice_new(首个设备) 第 %d 次: %d", i + 1, err);
+
+    /* 兜底：老的假 usbmuxd 路径（保留取证能力） */
+    if (!*dev) {
+        dump_mux_devices();
+        for (int i = 0; i < 3; i++) {
+            err = idevice_new_with_options(dev, udid, LOOKUP_USBmux_NETWORK);
+            if (err == 0 && *dev) break;
+            logmsg(1, "idevice_new(按UDID) 第 %d 次: %d", i + 1, err);
             usleep(300 * 1000);
         }
+        if (err != 0 || !*dev) {
+            for (int i = 0; i < 4; i++) {
+                err = idevice_new_with_options(dev, NULL, LOOKUP_USBmux_NETWORK);
+                if (err == 0 && *dev) { logmsg(0, "按 UDID 查不到，已改用列表首个设备建连（第 %d 次）", i + 1); break; }
+                logmsg(1, "idevice_new(首个设备) 第 %d 次: %d", i + 1, err);
+                usleep(300 * 1000);
+            }
+        }
+        if (err != 0 || !*dev) {
+            logmsg(1, "idevice_new 最终失败: %d（隧道/假usbmuxd未就位？）", err);
+            dump_mux_devices();
+            return -1;
+        }
+        err = lockdownd_client_new(*dev, ld, "Pallas");
     }
-    if (err != 0 || !*dev) {
-        logmsg(1, "idevice_new 最终失败: %d（隧道/假usbmuxd未就位？）", err);
-        dump_mux_devices();
-        return -1;
-    }
-    err = lockdownd_client_new(*dev, ld, "Pallas");
     if (err != 0 || !*ld) { logmsg(1, "lockdown 建连: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
     char *session_id = NULL;
     unsigned char ssl = 0;

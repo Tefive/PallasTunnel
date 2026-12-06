@@ -349,18 +349,14 @@ final class TunnelProbe {
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            // 等假 usbmuxd 就位再握手（最多 10 秒），避开失败路径缺陷
+            // v0.2.8：② 不再依赖假 usbmuxd（C 侧自造网络设备直连 10.7.0.1:62078），
+            // 这里只等隧道生效，等不到也照连，让 C 侧把真实错误打出来
             var waited = 0
-            while !Self.muxerPortUp() && waited < 10 {
+            while !TunnelProbe.shared.tunnelUp() && waited < 8 {
                 Thread.sleep(forTimeInterval: 1); waited += 1
             }
-            guard Self.muxerPortUp() else {
-                lg("muxer 端口未就位：重连 LocalDevVPN 后重点 ①", true)
-                return
-            }
-            Thread.sleep(forTimeInterval: 1)
-            // v0.2.4：确保 C 库走自建 usbmuxd（minimuxer 可能把自己的地址写回环境变量）
-            setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
+            lg("隧道检查：tunnel=\(TunnelProbe.shared.tunnelUp())（v0.2.8 直连 lockdown，不等 muxer）", false)
+            setenv("PALLAS_PEER_IP", "10.7.0.1", 1)
             if PallasBridge.probe(udid: udid, log: lg) {
                 lg("探测通过：可以执行写入", false)
             }

@@ -20,6 +20,14 @@ struct PallasTunnelApp: App {
         setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
         PallasMux.shared.startEarly()
         print("[Pallas] usbmuxd 固定为 \(PallasMux.socketAddress)（应用启动即监听）")
+
+        // v0.2.8：库里开 TLS 要读“宿主配对记录”，默认路径 /var/db/Apple/Lockdown 在 iOS 沙箱里
+        // 根本不存在。我们把 userpref 的读取改成从 App 容器来（见 pallas_userpref.c）。
+        let ldir = docs.appendingPathComponent("lockdown").path
+        try? FileManager.default.createDirectory(atPath: ldir, withIntermediateDirectories: true)
+        setenv("PALLAS_PAIRING_PATH", TunnelProbe.shared.pairingPath, 1)
+        setenv("PALLAS_LOCKDOWN_DIR", ldir, 1)
+        print("[Pallas] 配对记录路径=\(TunnelProbe.shared.pairingPath) 存在=\(TunnelProbe.shared.hasPairing)")
     }
 
     var body: some Scene {
