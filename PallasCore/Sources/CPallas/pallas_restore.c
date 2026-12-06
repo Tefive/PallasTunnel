@@ -29,24 +29,23 @@ typedef struct plist_st *plist_t;
 /* pallas_userpref.c：从 App 内的配对文件读字符串字段（返回 malloc 副本） */
 char *pallas_pairing_string(const char *key);
 
-/* idevice / lockdown */
+/* idevice */
 int idevice_new_with_options(idevice_t *device, const char *udid, int options);
 void idevice_free(idevice_t device);
 void idevice_set_debug_level(int level);
 /* 注意：usbmuxd_set_debug_level 该二进制包不导出（build19/20 两次链接实测），
  * weak_import 亦不被链接器放行 → 一律不引用，只用 idevice 级调试。 */
-int lockdownd_client_new_with_handshake(idevice_t device, lockdownd_client_t *client, const char *label);
-int lockdownd_client_new(idevice_t device, lockdownd_client_t *client, const char *label);
-/* 注意：第 2 参是 HostID（不是 SystemBUID），第 4 参是 int*（不是 unsigned char*）。
- * v0.2.8 传错这两个参数 → 写坏栈 → 返回 505886624 并闪退。 */
-int lockdownd_start_session(lockdownd_client_t client, const char *host_id, char **session_id, int *ssl_enabled);
-void lockdownd_client_free(lockdownd_client_t client);
-int lockdownd_start_service(lockdownd_client_t client, const char *identifier, lockdownd_service_descriptor_t *service);
-void lockdownd_service_descriptor_free(lockdownd_service_descriptor_t service);
-int lockdownd_get_value(lockdownd_client_t client, const char *domain, const char *key, plist_t *value);
+
+/* v0.3.1：lockdown 改由 pallas_session.c 用 property_list_service 自建。
+ * 库里那套 lockdownd_*（尤其 start_session）在这个包上会提前返回并在 free 时 abort，
+ * 真机 .ips 已证实（libmalloc: pointer being freed was not allocated）。 */
+int pallas_ld_open(idevice_t dev, void **sess);
+int pallas_ld_start_service(void *sess, const char *name, pallas_svc_t *out);
+int pallas_ld_get_string(void *sess, const char *key, char **out);
+void pallas_ld_close(void *sess);
 
 /* mobilebackup2 */
-int mobilebackup2_client_new(idevice_t device, lockdownd_service_descriptor_t service, mobilebackup2_client_t *client);
+int mobilebackup2_client_new(idevice_t device, void *service, mobilebackup2_client_t *client);
 void mobilebackup2_client_free(mobilebackup2_client_t client);
 int mobilebackup2_version_exchange(mobilebackup2_client_t client, double local_versions[], char count, double *remote_version);
 int mobilebackup2_send_request(mobilebackup2_client_t client, const char *request, const char *target_identifier, const char *source_identifier, plist_t options);
@@ -56,7 +55,7 @@ int mobilebackup2_receive_raw(mobilebackup2_client_t client, char *data, uint32_
 int mobilebackup2_send_status_response(mobilebackup2_client_t client, int status_code, const char *status_message, plist_t status_dict);
 
 /* afc（仅同步锁，best-effort） */
-int afc_client_new(idevice_t device, lockdownd_service_descriptor_t service, afc_client_t *client);
+int afc_client_new(idevice_t device, void *service, afc_client_t *client);
 void afc_client_free(afc_client_t client);
 int afc_file_open(afc_client_t client, const char *filename, int filemode, uint64_t *handle);
 int afc_file_lock(afc_client_t client, uint64_t handle, int operation);
@@ -231,9 +230,9 @@ static idevice_t pallas_make_net_device(const char *udid, const char *ip) {
     return (idevice_t)d;
 }
 
-static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld) {
+static int open_device(const char *udid, idevice_t *dev, void **sess) {
     int err = -3;
-    *dev = NULL; *ld = NULL;
+    *dev = NULL; *sess = NULL;
     const char *envaddr = getenv("USBMUXD_SOCKET_ADDRESS");
     logmsg(0, "C 侧 USBMUXD_SOCKET_ADDRESS=%s", envaddr ? envaddr : "(空)");
 
@@ -243,9 +242,12 @@ static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld)
     for (int i = 0; i < 3; i++) {
         idevice_t d = pallas_make_net_device(udid, peer);
         if (!d) { logmsg(1, "自造网络设备失败（内存/地址解析）"); break; }
-        err = lockdownd_client_new(d, ld, "Pallas");
-        if (err == 0 && *ld) { *dev = d; logmsg(0, "已直连 %s:62078（第 %d 次）", peer, i + 1); break; }
-        logmsg(1, "直连 lockdown 第 %d 次: %d", i + 1, err);
+        if (pallas_ld_open(d, sess) == 0 && *sess) {
+            *dev = d;
+            logmsg(0, "已直连 %s:62078 并建好会话（第 %d 次）", peer, i + 1);
+            return 0;
+        }
+        logmsg(1, "直连会话 第 %d 次失败", i + 1);
         idevice_free(d);
         usleep(500 * 1000);
     }
@@ -272,67 +274,38 @@ static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld)
             dump_mux_devices();
             return -1;
         }
-        err = lockdownd_client_new(*dev, ld, "Pallas");
+        if (pallas_ld_open(*dev, sess) != 0) {
+            logmsg(1, "lockdown 会话建立失败");
+            idevice_free(*dev); *dev = NULL;
+            return -1;
+        }
     }
-    if (err != 0 || !*ld) { logmsg(1, "lockdown 建连: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
-
-    /* StartSession：第 2 参是 HostID。优先用配对文件里的 HostID（与电脑侧一致），
-     * 读不到再退回 Swift 传进来的 BUID 兜底，保证不会因为空指针直接失败。 */
-    char *host_id = pallas_pairing_string("HostID");
-    if (!host_id) {
-        const char *env_host = getenv("PALLAS_HOST_ID");
-        if (env_host && env_host[0]) host_id = strdup(env_host);
-    }
-    logmsg(0, "StartSession 使用 HostID=%s", host_id ? host_id : "(空)");
-    char *session_id = NULL;
-    int ssl = 0;
-    logmsg(0, "调用 lockdownd_start_session（host_id=%s）", host_id ? host_id : "");
-    err = lockdownd_start_session(*ld, host_id ? host_id : "", &session_id, &ssl);
-    if (host_id) free(host_id);
-    logmsg(0, "lockdownd_start_session 返回 %d (0x%08X)，ssl=%d", err, (unsigned)err, ssl);
-    if (session_id) free(session_id);
-    if (err != 0) {
-        logmsg(1, "StartSession: %d（配对记录是否仍被本机信任？）", err);
-        lockdownd_client_free(*ld); *ld = NULL;
-        idevice_free(*dev); *dev = NULL;
-        return -1;
-    }
-    logmsg(0, "StartSession 成功（跳过 ValidatePair，SSL=%d）", ssl);
     return 0;
 }
 
 int pallas_lockdown_value(const char *udid, const char *key, char **out) {
     *out = NULL;
-    idevice_t dev = NULL; lockdownd_client_t ld = NULL;
-    if (open_device(udid, &dev, &ld) != 0) return -1;
-    plist_t val = NULL;
-    int err = lockdownd_get_value(ld, NULL, key, &val);
-    int rc = -1;
-    if (err == 0 && val) {
-        char *s = NULL;
-        plist_get_string_val(val, &s);
-        if (s) { *out = s; rc = 0; }
-        plist_free(val);
-    }
-    lockdownd_client_free(ld); idevice_free(dev);
+    idevice_t dev = NULL; void *sess = NULL;
+    if (open_device(udid, &dev, &sess) != 0) return -1;
+    int rc = pallas_ld_get_string(sess, key, out);
+    pallas_ld_close(sess); idevice_free(dev);
     return rc;
 }
 
 int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
     g_cb = cb;
     g_ctx = ctx;
-    idevice_t dev = NULL; lockdownd_client_t ld = NULL;
-    if (open_device(udid, &dev, &ld) != 0) return -1;
-    lockdownd_service_descriptor_t svc = NULL;
-    int err = lockdownd_start_service(ld, "com.apple.mobilebackup2", &svc);
-    if (err != 0 || !svc) {
-        logmsg(1, "启动 mobilebackup2: %d", err);
-        lockdownd_client_free(ld); idevice_free(dev);
+    idevice_t dev = NULL; void *sess = NULL;
+    if (open_device(udid, &dev, &sess) != 0) return -1;
+    pallas_svc_t svc;
+    if (pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc) != 0) {
+        logmsg(1, "启动 mobilebackup2 失败");
+        pallas_ld_close(sess); idevice_free(dev);
         return -1;
     }
-    logmsg(0, "Started \"com.apple.mobilebackup2\"（与电脑版日志同款）");
-    lockdownd_service_descriptor_free(svc);
-    lockdownd_client_free(ld); idevice_free(dev);
+    logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d）", svc.port, (int)svc.ssl_enabled);
+    free(svc.identifier);
+    pallas_ld_close(sess); idevice_free(dev);
     return 0;
 }
 
@@ -469,14 +442,14 @@ static void status_ok(mobilebackup2_client_t mb2) {
 int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb, void *ctx) {
     g_cb = cb;
     g_ctx = ctx;
-    idevice_t dev = NULL; lockdownd_client_t ld = NULL;
-    if (open_device(udid, &dev, &ld) != 0) return -1;
+    idevice_t dev = NULL; void *sess = NULL;
+    if (open_device(udid, &dev, &sess) != 0) return -1;
 
     /* AFC 同步锁（best-effort，与电脑版一致） */
-    lockdownd_service_descriptor_t afcsvc = NULL;
-    if (lockdownd_start_service(ld, "com.apple.afc", &afcsvc) == 0 && afcsvc) {
+    pallas_svc_t afcsvc;
+    if (pallas_ld_start_service(sess, "com.apple.afc", &afcsvc) == 0) {
         afc_client_t afc = NULL;
-        if (afc_client_new(dev, afcsvc, &afc) == 0 && afc) {
+        if (afc_client_new(dev, &afcsvc, &afc) == 0 && afc) {
             uint64_t handle = 0;
             if (afc_file_open(afc, "/com.apple.itunes.lock_sync", 2, &handle) == 0 && handle) {
                 afc_file_lock(afc, handle, 2);
@@ -484,22 +457,22 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
             }
             afc_client_free(afc);
         }
-        lockdownd_service_descriptor_free(afcsvc);
+        free(afcsvc.identifier);
     }
 
-    lockdownd_service_descriptor_t svc = NULL;
-    int err = lockdownd_start_service(ld, "com.apple.mobilebackup2", &svc);
-    if (err != 0 || !svc) {
-        logmsg(1, "启动 mobilebackup2: %d", err);
-        lockdownd_client_free(ld); idevice_free(dev);
+    pallas_svc_t svc;
+    int err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
+    if (err != 0) {
+        logmsg(1, "启动 mobilebackup2 失败");
+        pallas_ld_close(sess); idevice_free(dev);
         return -1;
     }
     mobilebackup2_client_t mb2 = NULL;
-    err = mobilebackup2_client_new(dev, svc, &mb2);
-    lockdownd_service_descriptor_free(svc);
+    err = mobilebackup2_client_new(dev, &svc, &mb2);
+    free(svc.identifier);
     if (err != 0 || !mb2) {
         logmsg(1, "mobilebackup2_client_new: %d", err);
-        lockdownd_client_free(ld); idevice_free(dev);
+        pallas_ld_close(sess); idevice_free(dev);
         return -1;
     }
 
@@ -508,7 +481,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     err = mobilebackup2_version_exchange(mb2, versions, 2, &remote);
     if (err != 0) {
         logmsg(1, "版本交换: %d", err);
-        mobilebackup2_client_free(mb2); lockdownd_client_free(ld); idevice_free(dev);
+        mobilebackup2_client_free(mb2); pallas_ld_close(sess); idevice_free(dev);
         return -1;
     }
     logmsg(0, "协议版本 %.1f", remote);
@@ -523,7 +496,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     plist_free(opts);
     if (err != 0) {
         logmsg(1, "Restore 请求被拒: %d", err);
-        mobilebackup2_client_free(mb2); lockdownd_client_free(ld); idevice_free(dev);
+        mobilebackup2_client_free(mb2); pallas_ld_close(sess); idevice_free(dev);
         return -1;
     }
     logmsg(0, "Restore 请求已受理，进入文件对话…");
@@ -631,7 +604,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     }
 
     mobilebackup2_client_free(mb2);
-    lockdownd_client_free(ld);
+    pallas_ld_close(sess);
     idevice_free(dev);
     if (operation_ok) {
         logmsg(0, reboot ? "Restore Successful，设备将自动重启" : "Restore Successful");

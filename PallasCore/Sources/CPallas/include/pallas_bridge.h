@@ -10,6 +10,15 @@ extern "C" {
 /// 日志回调：is_err != 0 表示错误行；ctx 为调用方透传上下文。
 typedef void (*pallas_log_cb)(const char *msg, int is_err, void *ctx);
 
+/// v0.3.1：自建 lockdown 会话用到的服务描述符。
+/// 布局必须与库里的 struct lockdownd_service_descriptor 一致（port/ssl_enabled/identifier），
+/// 因为我们会把它直接传给 mobilebackup2_client_new / afc_client_new。
+typedef struct pallas_svc {
+    uint16_t port;
+    uint8_t ssl_enabled;
+    char *identifier;
+} pallas_svc_t;
+
 /// 探测：idevice → lockdown 握手 → 启动 com.apple.mobilebackup2。
 /// 返回 0 成功，非 0 失败码。
 int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx);
