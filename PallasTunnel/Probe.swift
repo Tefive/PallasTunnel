@@ -33,6 +33,19 @@ final class TunnelProbe {
         FileManager.default.fileExists(atPath: pairingPath)
     }
 
+    /// 免选择器兜底：App 的 Documents 目录在「文件」App 里可见
+    /// （On My iPhone → Pallas Tunnel）。把配对文件拖进去即自动认领。
+    func scanDocuments() -> Bool {
+        if hasPairing { return true }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let found = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil))?
+            .first(where: { $0.pathExtension == "mobiledevicepairing" && $0.path != pairingPath })
+        if let found = found {
+            try? importPairing(from: found)
+        }
+        return hasPairing
+    }
+
     /// 从「文件」App 导入配对文件
     func importPairing(from src: URL) throws {
         let scoped = src.startAccessingSecurityScopedResource()

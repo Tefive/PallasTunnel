@@ -50,14 +50,15 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showPicker) { pickerSheet }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType.item]) { result in
-            if case .success(let url) = result {
+        .sheet(isPresented: $showImporter) {
+            PairingPicker { url in
+                showImporter = false
                 do {
                     try TunnelProbe.shared.importPairing(from: url)
                     hasPairing = true
                     add("配对文件已导入：\(url.lastPathComponent)", false)
                 } catch { add("导入失败：\(error.localizedDescription)", true) }
-            }
+            } onCancel: { showImporter = false }
         }
         .onReceive(NotificationCenter.default.publisher(for: .pallasPairingImported)) { _ in
             hasPairing = true
@@ -66,7 +67,13 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .pallasPairingImportFailed)) { note in
             add("导入失败：\(note.object as? String ?? "未知")", true)
         }
-        .onAppear { loadCatalog() }
+        .onAppear {
+            loadCatalog()
+            hasPairing = TunnelProbe.shared.scanDocuments()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            hasPairing = TunnelProbe.shared.scanDocuments()
+        }
     }
 
     // MARK: - 区块
