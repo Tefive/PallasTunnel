@@ -12,13 +12,13 @@ let package = Package(
         // 同进程内 minimuxer 已 setenv USBMUXD_SOCKET_ADDRESS 指向假 usbmuxd，
         // 故本库所有连接自动走回环隧道。
         .binaryTarget(
-            name: "libimobiledevice",
+            name: "PallasImobiledevice",
             url: "https://github.com/SideStore/libimobiledevice-xcframework/releases/download/1.4.0-ss-0f88f7b/libimobiledevice.xcframework.zip",
             checksum: "7ccbdd56b074807461fc43d2e32ba92f20df2501a6c14cf9f64a917e7f3fe6e7"
         ),
         .target(
             name: "CPallas",
-            dependencies: ["libimobiledevice"],
+            dependencies: ["PallasImobiledevice"],
             path: "Sources/CPallas",
             publicHeadersPath: "include"
         ),
