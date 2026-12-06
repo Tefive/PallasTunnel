@@ -108,7 +108,11 @@ struct RestoreEngine {
     /// 电脑版每次 restore 后都等设备重启（_reboot_wait），这里保持一致：reboot=true。
     private static func restoreSession(dir: URL, label: String, log: @escaping Log) {
         guard let udid = udid else {
-            log("UDID 未取到：先点「启动隧道」", true)
+            log("UDID 未取到：先点「① 起 muxer」", true)
+            return
+        }
+        guard TunnelProbe.muxerPortUp() else {
+            log("muxer 端口未就位：重连 LocalDevVPN 后重点 ①", true)
             return
         }
         let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
