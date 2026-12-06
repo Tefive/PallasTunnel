@@ -1,5 +1,5 @@
 import Foundation
-import NetworkExtension
+import Darwin
 
 #if canImport(Minimuxer)
 import Minimuxer
@@ -8,20 +8,17 @@ import Minimuxer
 import PallasCore
 #endif
 
-/// 隧道层（定稿实现）：
-/// ⓪ 内置 VPN = 本工程 TunnelProv 扩展（源/目的对调回环，LocalDevVPN 同原理），
-///    按需连接：首次系统授权后，含重启在内系统自动拉起。
+/// 隧道层（定稿实现·外置隧道模式）：
+/// 隧道由 App Store 版 LocalDevVPN 提供（系统级 utun，与原本内置扩展同原理）。
+/// Pallas 本体不含 VPN 扩展、不需要 packet-tunnel entitlement → 任意证书可签（含全能签免费企业证）。
 /// ① minimuxer core.start → 假 usbmuxd(127.0.0.1:27015) + USBMUXD_SOCKET_ADDRESS 环境变量，
 ///    同进程的 PallasCore（libimobiledevice C）自动走隧道。
 final class TunnelProbe {
 
     static let shared = TunnelProbe()
 
-    static let ifaceIP = "10.7.1.1/32"
-    static let peerIP = "10.7.0.1/32"
-    static let providerBundleID = "com.pallas.tunnel.tunnelprov"
-    static let ifaceKey = "TunnelIfaceIP"
-    static let peerKey = "TunnelPeerIP"
+    static let ifaceAddr = "10.7.1.1"   // LocalDevVPN 默认隧道接口地址
+    static let peerAddr = "10.7.0.1"
 
     /// 配对文件存放位置（SideStore 生态的 .mobiledevicepairing）
     var pairingPath: String {
@@ -61,62 +58,28 @@ final class TunnelProbe {
         { msg, err in DispatchQueue.main.async { log(msg, err) } }
     }
 
-    // MARK: - ⓪ 内置 VPN（按需连接）
+    // MARK: - 外置隧道检测（LocalDevVPN 是否已连接）
 
-    func startBuiltinVPN(log: @escaping (String, Bool) -> Void) {
-        let lg = mainLog(log)
-        NETunnelProviderManager.loadAllFromPreferences { managers, error in
-            if let error = error {
-                lg("读取 VPN 配置失败：\(error.localizedDescription)", true)
-                return
-            }
-            let m = managers?.first ?? NETunnelProviderManager()
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.providerBundleID
-            proto.serverAddress = "10.7.0.1"
-            proto.providerConfiguration = [
-                Self.ifaceKey: Self.ifaceIP,
-                Self.peerKey: Self.peerIP,
-            ]
-            m.protocolConfiguration = proto
-            m.localizedDescription = "Pallas Tunnel"
-            m.isEnabled = true
-            // 按需连接：首次授权后系统自动拉起（含重启后），客户无感
-            m.isOnDemandEnabled = true
-            m.onDemandRules = [NEOnDemandRuleConnect()]
-            m.saveToPreferences { err in
-                if let err = err {
-                    lg("保存 VPN 配置失败：\(err.localizedDescription)（证书需带 packet-tunnel 能力）", true)
-                    return
-                }
-                NETunnelProviderManager.loadAllFromPreferences { ms, _ in
-                    let mm = ms?.first ?? m
-                    do {
-                        try mm.connection.startVPNTunnel()
-                        lg("隧道启动中…首次会弹系统 VPN 授权，点「允许」", false)
-                    } catch {
-                        lg("startVPNTunnel：\(error.localizedDescription)", true)
-                    }
+    /// 纯 getifaddrs 看 utun 接口地址，不发起网络连接、不触发本地网络权限弹窗。
+    func tunnelUp() -> Bool {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return false }
+        defer { freeifaddrs(ifap) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = cur {
+            if (Int32(p.pointee.ifa_flags) & IFF_UP) != 0,
+               let addr = p.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                               &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0,
+                   String(cString: host) == Self.ifaceAddr {
+                    return true
                 }
             }
+            cur = p.pointee.ifa_next
         }
-    }
-
-    /// 关闭隧道：停 VPN + 关按需连接，把 VPN 名额还给客户。
-    func stopTunnel(log: @escaping (String, Bool) -> Void) {
-        let lg = mainLog(log)
-        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-            guard let managers = managers, !managers.isEmpty else {
-                lg("没有已保存的 VPN 配置", false)
-                return
-            }
-            for m in managers {
-                m.connection.stopVPNTunnel()
-                m.isOnDemandEnabled = false
-                m.saveToPreferences { _ in }
-            }
-            lg("隧道已关闭，按需连接已解除（VPN 名额已归还）", false)
-        }
+        return false
     }
 
     // MARK: - ① 起 minimuxer

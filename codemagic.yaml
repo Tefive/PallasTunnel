@@ -7,7 +7,7 @@ workflows:
       xcode: 16.4
     scripts:
       - name: 安装 xcodegen
-        script: brew install xcodegen ldid
+        script: brew install xcodegen
       - name: 拉取 minimuxer（含 Common/DeviceGateway 本地依赖）
         script: |
           mkdir -p vendor
@@ -28,11 +28,6 @@ workflows:
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build.log
           test -f build/Build/Products/Release-iphoneos/PallasTunnel.app/PallasTunnel
-      - name: ldid 注入权限（VPN 能力随包走，重签不丢）
-        script: |
-          APP=build/Build/Products/Release-iphoneos/PallasTunnel.app
-          ldid -SPallasTunnel/PallasTunnel.entitlements "$APP/PallasTunnel"
-          ldid -STunnelProv/TunnelProv.entitlements "$APP/PlugIns/TunnelProv.appex/TunnelProv"
       - name: 打包 IPA
         script: |
           mkdir -p Payload

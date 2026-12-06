@@ -22,6 +22,7 @@ struct ContentView: View {
     @State private var needsReboot = false     // ① 做完必须重启才放行 ③（红线）
     @State private var hasPairing = TunnelProbe.shared.hasPairing
     @State private var showImporter = false
+    @State private var tunnelUp = false
     @State private var logs: [LogLine] = []
 
     private let bg     = Color(red: 0.106, green: 0.125, blue: 0.153)
@@ -70,9 +71,11 @@ struct ContentView: View {
         .onAppear {
             loadCatalog()
             hasPairing = TunnelProbe.shared.scanDocuments()
+            tunnelUp = TunnelProbe.shared.tunnelUp()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             hasPairing = TunnelProbe.shared.scanDocuments()
+            tunnelUp = TunnelProbe.shared.tunnelUp()
         }
     }
 
@@ -121,10 +124,19 @@ struct ContentView: View {
 
     private var tunnelCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("隧道").font(.system(size: 13, weight: .semibold)).foregroundColor(fg)
-            Button { TunnelProbe.shared.startBuiltinVPN(log: add) } label: {
-                Text("⓪ 启动内置 VPN").frame(maxWidth: .infinity)
-            }.buttonStyle(PButton(bg: accent, fg: .white))
+            HStack {
+                Text("隧道（外置 LocalDevVPN）").font(.system(size: 13, weight: .semibold)).foregroundColor(fg)
+                Spacer()
+                Text(tunnelUp ? "已连接 ✓" : "未连接")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(tunnelUp ? .green : .orange)
+            }
+            Button {
+                tunnelUp = TunnelProbe.shared.tunnelUp()
+                add(tunnelUp ? "检测到隧道：LocalDevVPN 已连接，可跑 ①" : "未检测到隧道：先打开 LocalDevVPN 连接，再回来刷新", !tunnelUp)
+            } label: {
+                Text("刷新隧道检测").frame(maxWidth: .infinity)
+            }.buttonStyle(PButton(bg: card, fg: fg))
             HStack(spacing: 8) {
                 Button { TunnelProbe.shared.start(log: add) } label: {
                     Text("① 起 muxer").frame(maxWidth: .infinity)
@@ -133,9 +145,8 @@ struct ContentView: View {
                     Text("② 探测备份服务").frame(maxWidth: .infinity)
                 }.buttonStyle(PButton(bg: card, fg: fg))
             }
-            Button { TunnelProbe.shared.stopTunnel(log: add) } label: {
-                Text("关闭隧道（不用时点，还回 VPN 名额）").frame(maxWidth: .infinity)
-            }.buttonStyle(PButton(bg: card, fg: sub))
+            Text("美区 App Store 免费装 LocalDevVPN 并连接（开启动即自动连接）；重启后开它一次重连。关隧道去 LocalDevVPN 里操作。")
+                .font(.system(size: 11)).foregroundColor(sub)
         }
         .padding(14).background(card)
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(border, lineWidth: 1))
@@ -179,6 +190,9 @@ struct ContentView: View {
                     Text("⚠️ 刚做完①：先重启手机再点③，同批写入通道会被冲掉（真机红线）")
                         .font(.system(size: 11)).foregroundColor(.orange)
                 }
+            } else {
+                Text("③ 写通道值：本系统不需要（≥14.5 自动查旧版通道），流程为 ①→②→④")
+                    .font(.system(size: 11)).foregroundColor(sub)
             }
 
             Button { stepRevert() } label: {
@@ -284,9 +298,8 @@ struct ContentView: View {
     private func stepRevert() {
         RestoreEngine.run(RestoreEngine.revertFiles(), label: "清除配置", log: add)
         needsReboot = false
-        // 流程收尾：自动关隧道，把 VPN 名额还给客户
-        TunnelProbe.shared.stopTunnel(log: add)
-        add("全部完成，隧道已自动关闭。本软件可随时删除，无残留", false)
+        // 流程收尾：外置隧道由客户在 LocalDevVPN 里断开
+        add("全部完成。去 LocalDevVPN 断开隧道即可；本软件可随时删除，无残留", false)
     }
 
     private func add(_ text: String, _ bad: Bool) {
