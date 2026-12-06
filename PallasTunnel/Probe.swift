@@ -56,7 +56,10 @@ final class TunnelProbe {
     }
 
     private func mainLog(_ log: @escaping (String, Bool) -> Void) -> (String, Bool) -> Void {
-        { msg, err in DispatchQueue.main.async { log(msg, err) } }
+        { msg, err in
+            print("[Pallas] \(err ? "ERR" : "OK") \(msg)")
+            DispatchQueue.main.async { log(msg, err) }
+        }
     }
 
     // MARK: - 外置隧道检测（LocalDevVPN 是否已连接）
@@ -102,16 +105,21 @@ final class TunnelProbe {
 
     /// 假 usbmuxd(127.0.0.1:27015) 是否在听。握手前的就位检查，
     /// 避开 libimobiledevice 握手失败路径的 free 野指针缺陷。
-    static func muxerPortUp() -> Bool {
+    static func muxerPortUp() -> Bool { portUp("127.0.0.1") }
+
+    /// 隧道对端(10.7.0.1:27015) TCP 是否可达（走 LocalDevVPN 回环）。
+    static func peerPortUp() -> Bool { portUp("10.7.0.1") }
+
+    static func portUp(_ ip: String) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
-        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = UInt16(27015).bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_addr.s_addr = inet_addr(ip)
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -147,6 +155,7 @@ final class TunnelProbe {
                     getConnectionMode: { .localVPN }
                 ))
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
+                lg("预检：tunnel=\(tunnelUp()) muxerPort=\(Self.muxerPortUp()) peer27015=\(Self.peerPortUp())", false)
                 try await m.core.start(pairingFile: content, mountPath: docs)
                 lg("minimuxer 已启动（假 usbmuxd 就位，C 库自动走隧道）", false)
 
