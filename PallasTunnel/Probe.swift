@@ -297,9 +297,9 @@ final class TunnelProbe {
                 // 保证 libimobiledevice 第一次取地址时看到的就是我们；
                 // minimuxer 自己的假 usbmuxd 在构建时被挪到 27017，不会再抢这个端口。
                 let earlyUDID = Self.pairingUDID()
-                let muxOK = PallasMux.shared.start(pairingPath: pairingPath,
-                                                   udid: earlyUDID ?? "",
-                                                   buid: Self.pairingValue("SystemBUID"))
+                let muxOK = PallasMux.shared.configure(pairingPath: pairingPath,
+                                                       udid: earlyUDID ?? "",
+                                                       buid: Self.pairingValue("SystemBUID"))
                 setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
                 lg(muxOK ? "PallasMux 已就位（\(PallasMux.socketAddress)），C 库走自建 usbmuxd"
                          : "PallasMux 启动失败：\(PallasMux.socketAddress) 被占用？", !muxOK)

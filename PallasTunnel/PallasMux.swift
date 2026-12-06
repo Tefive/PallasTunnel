@@ -36,13 +36,21 @@ final class PallasMux {
 
     // MARK: - 生命周期
 
-    @discardableResult
-    func start(pairingPath: String, udid: String, buid: String?) -> Bool {
-        self.udid = udid
-        self.pairData = (try? Data(contentsOf: URL(fileURLWithPath: pairingPath))) ?? Data()
-        self.buid = buid ?? "00000000-0000-0000-0000-000000000000"
-        if listener != nil { return true }
+    /// 启动时立刻开始监听（此时还不知道 UDID，先空着，取到后再 configure 补上）。
+    func startEarly() {
+        _ = ensureListening()
+    }
 
+    @discardableResult
+    func configure(pairingPath: String, udid: String, buid: String?) -> Bool {
+        self.udid = udid
+        self.pairData = (try? Data(contentsOf: URL(fileURLWithPath: pairingPath))) ?? self.pairData
+        self.buid = buid ?? self.buid
+        return ensureListening()
+    }
+
+    private func ensureListening() -> Bool {
+        if listener != nil { return true }
         guard let p = NWEndpoint.Port(rawValue: Self.port) else { return false }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true

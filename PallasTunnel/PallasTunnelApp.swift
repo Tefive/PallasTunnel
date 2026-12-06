@@ -13,6 +13,13 @@ struct PallasTunnelApp: App {
         setvbuf(stdout, nil, _IONBF, 0)
         setvbuf(stderr, nil, _IONBF, 0)
         print("[Pallas] ==== log start \(Date()) v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?") ====")
+
+        // v0.2.6：进程一启动就把 usbmuxd 地址钉在我们自己的端口上，并立刻开始监听。
+        // libimobiledevice 只在“第一次取地址”时生效，若那一刻指向一个还没监听的端口，
+        // 失败结果会被它缓存，之后全部返回 -3（这就是 ② 反复 -3 的最后一环）。
+        setenv("USBMUXD_SOCKET_ADDRESS", PallasMux.socketAddress, 1)
+        PallasMux.shared.startEarly()
+        print("[Pallas] usbmuxd 固定为 \(PallasMux.socketAddress)（应用启动即监听）")
     }
 
     var body: some Scene {

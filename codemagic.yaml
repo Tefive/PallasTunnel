@@ -56,6 +56,33 @@ workflows:
           open(p, "w").write(s.replace(old, new, 1))
           print("patched usbmuxdPort -> 27017")
           PY
+      - name: 补丁 minimuxer：不再改写 USBMUXD_SOCKET_ADDRESS（保住应用启动时钉好的地址）
+        script: |
+          python3 - <<'PY'
+          p = "vendor/minimuxer/Sources/MinimuxerImpl.swift"
+          s = open(p).read()
+          old = (
+              "    private func retargetUsbmuxdAddr() {\n"
+              "        verboseLog(\"[minimuxer] unsetenv(USBMUXD_SOCKET_ADDRESS)\")\n"
+              "        unsetenv(MinimuxerConstants.usbmuxdEnvKey)\n"
+              "        verboseLog(\"[minimuxer] setenv(USBMUXD_SOCKET_ADDRESS, \\(MinimuxerConstants.usbmuxdSocket))\")\n"
+              "        setenv(MinimuxerConstants.usbmuxdEnvKey, MinimuxerConstants.usbmuxdSocket, 1)\n"
+              "        let value = String(cString: getenv(MinimuxerConstants.usbmuxdEnvKey))\n"
+              "        verboseLog(\"[minimuxer] getenv(USBMUXD_SOCKET_ADDRESS) = \\(value)\")\n"
+              "    }"
+          )
+          new = (
+              "    private func retargetUsbmuxdAddr() {\n"
+              "        // Pallas: 保留应用启动时钉好的地址，避免把库的首次取地址挤进监听未就绪的窗口。\n"
+              "        if let v = getenv(MinimuxerConstants.usbmuxdEnvKey) {\n"
+              "            verboseLog(\"[minimuxer] keep USBMUXD_SOCKET_ADDRESS = \\(String(cString: v))\")\n"
+              "        }\n"
+              "    }"
+          )
+          assert old in s, "retargetUsbmuxdAddr anchor not found"
+          open(p, "w").write(s.replace(old, new, 1))
+          print("patched retargetUsbmuxdAddr OK")
+          PY
       - name: 生成工程
         script: xcodegen generate
       - name: 编译
