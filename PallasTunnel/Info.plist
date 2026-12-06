@@ -38,6 +38,13 @@
 	<string>Dark</string>
 	<key>UIRequiresFullScreen</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Pallas 需要连接本机设备隧道以完成备份与恢复，流量仅在本机回环，不发送外部。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_apple-mobdev2._tcp</string>
+		<string>_apple-mobdev._tcp</string>
+	</array>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>
