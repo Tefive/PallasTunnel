@@ -1,0 +1,35 @@
+name: PallasTunnel
+options:
+  bundleIdPrefix: com.pallas
+  deploymentTarget:
+    iOS: "14.0"
+  createIntermediateGroups: true
+
+packages:
+  minimuxer:
+    url: https://github.com/SideStore/minimuxer
+    branch: develop
+
+settings:
+  base:
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_BITCODE: NO
+    SWIFT_VERSION: "5.0"
+
+targets:
+  PallasTunnel:
+    type: application
+    platform: iOS
+    sources:
+      - path: PallasTunnel
+    dependencies:
+      - package: minimuxer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pallas.tunnel
+        INFOPLIST_FILE: PallasTunnel/Info.plist
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
