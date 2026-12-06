@@ -155,6 +155,10 @@ final class TunnelProbe {
                     getConnectionMode: { .localVPN }
                 ))
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
+                // v0.1.4：开 C 库调试输出（stderr 已重定向进 pallas.log），
+                // 握手失败的具体错误码会在崩溃前落盘，供下一轮精确修复
+                setenv("IDEVICE_DEBUG", "1", 1)
+                setenv("USBMUXD_DEBUG", "1", 1)
                 lg("预检：tunnel=\(tunnelUp()) muxerPort=\(Self.muxerPortUp()) peer27015=\(Self.peerPortUp())", false)
                 try await m.core.start(pairingFile: content, mountPath: docs)
                 lg("minimuxer 已启动（假 usbmuxd 就位，C 库自动走隧道）", false)
