@@ -230,6 +230,12 @@ static idevice_t pallas_make_net_device(const char *udid, const char *ip) {
     return (idevice_t)d;
 }
 
+/* v0.3.3：idevice_free 在本工程实际链到 minimuxer 的 Rust 实现（idevice_ffi），
+ * 对手工构造的 struct idevice_private 调用它会在 core::ptr::drop_glue 里
+ * 解引用非法 Box → SIGSEGV（真机 23:04:03 崩溃栈证实）。
+ * 所以设备一律不释放：进程寿命很短，泄漏这点内存无害。 */
+static void release_dev(idevice_t d) { (void)d; }
+
 static int open_device(const char *udid, idevice_t *dev, void **sess) {
     int err = -3;
     *dev = NULL; *sess = NULL;
@@ -248,7 +254,7 @@ static int open_device(const char *udid, idevice_t *dev, void **sess) {
             return 0;
         }
         logmsg(1, "直连会话 第 %d 次失败", i + 1);
-        idevice_free(d);
+        release_dev(d);
         usleep(500 * 1000);
     }
 
@@ -276,7 +282,7 @@ static int open_device(const char *udid, idevice_t *dev, void **sess) {
         }
         if (pallas_ld_open(*dev, sess) != 0) {
             logmsg(1, "lockdown 会话建立失败");
-            idevice_free(*dev); *dev = NULL;
+            *dev = NULL;
             return -1;
         }
     }
@@ -288,7 +294,7 @@ int pallas_lockdown_value(const char *udid, const char *key, char **out) {
     idevice_t dev = NULL; void *sess = NULL;
     if (open_device(udid, &dev, &sess) != 0) return -1;
     int rc = pallas_ld_get_string(sess, key, out);
-    pallas_ld_close(sess); idevice_free(dev);
+    pallas_ld_close(sess); release_dev(dev);
     return rc;
 }
 
@@ -300,12 +306,12 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
     pallas_svc_t svc;
     if (pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc) != 0) {
         logmsg(1, "启动 mobilebackup2 失败");
-        pallas_ld_close(sess); idevice_free(dev);
+        pallas_ld_close(sess); release_dev(dev);
         return -1;
     }
     logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d）", svc.port, (int)svc.ssl_enabled);
     free(svc.identifier);
-    pallas_ld_close(sess); idevice_free(dev);
+    pallas_ld_close(sess); release_dev(dev);
     return 0;
 }
 
@@ -464,7 +470,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     int err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
     if (err != 0) {
         logmsg(1, "启动 mobilebackup2 失败");
-        pallas_ld_close(sess); idevice_free(dev);
+        pallas_ld_close(sess); release_dev(dev);
         return -1;
     }
     mobilebackup2_client_t mb2 = NULL;
@@ -472,7 +478,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     free(svc.identifier);
     if (err != 0 || !mb2) {
         logmsg(1, "mobilebackup2_client_new: %d", err);
-        pallas_ld_close(sess); idevice_free(dev);
+        pallas_ld_close(sess); release_dev(dev);
         return -1;
     }
 
@@ -481,7 +487,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     err = mobilebackup2_version_exchange(mb2, versions, 2, &remote);
     if (err != 0) {
         logmsg(1, "版本交换: %d", err);
-        mobilebackup2_client_free(mb2); pallas_ld_close(sess); idevice_free(dev);
+        mobilebackup2_client_free(mb2); pallas_ld_close(sess); release_dev(dev);
         return -1;
     }
     logmsg(0, "协议版本 %.1f", remote);
@@ -496,7 +502,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     plist_free(opts);
     if (err != 0) {
         logmsg(1, "Restore 请求被拒: %d", err);
-        mobilebackup2_client_free(mb2); pallas_ld_close(sess); idevice_free(dev);
+        mobilebackup2_client_free(mb2); pallas_ld_close(sess); release_dev(dev);
         return -1;
     }
     logmsg(0, "Restore 请求已受理，进入文件对话…");
@@ -605,7 +611,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
 
     mobilebackup2_client_free(mb2);
     pallas_ld_close(sess);
-    idevice_free(dev);
+    release_dev(dev);
     if (operation_ok) {
         logmsg(0, reboot ? "Restore Successful，设备将自动重启" : "Restore Successful");
         return 0;
