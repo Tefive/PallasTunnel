@@ -81,16 +81,22 @@ struct RestoreEngine {
 
     /// 构造部分备份 → 经隧道恢复进设备。label 用于日志。
     static func run(_ files: [File], label: String, log: @escaping Log) {
-        do {
-            let dir = try BackupBuilder.build(files: files, lockdown: lockdownInfo())
-            log("备份目录已构造：\(files.count) 个文件 → \(dir.lastPathComponent)", false)
-            for f in files {
-                log("· \(f.domain) | \(f.path) | \(f.data.count) 字节", false)
+        // v0.3.7：恢复会话会阻塞几十秒（TLS 握手、端口被拒后换端口重试），
+        // 原来是在按钮回调里同步跑 → 主线程卡死、界面无响应（真机 00:27 现象）。
+        // 全部挪到后台队列，日志统一回主线程。
+        let lg: Log = { msg, err in DispatchQueue.main.async { log(msg, err) } }
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let dir = try BackupBuilder.build(files: files, lockdown: lockdownInfo())
+                lg("备份目录已构造：\(files.count) 个文件 → \(dir.lastPathComponent)", false)
+                for f in files {
+                    lg("· \(f.domain) | \(f.path) | \(f.data.count) 字节", false)
+                }
+                restoreSession(dir: dir, label: label, log: lg)
+                try? FileManager.default.removeItem(at: dir)
+            } catch {
+                lg("构造备份失败：\(error.localizedDescription)", true)
             }
-            restoreSession(dir: dir, label: label, log: log)
-            try? FileManager.default.removeItem(at: dir)
-        } catch {
-            log("构造备份失败：\(error.localizedDescription)", true)
         }
     }
 
