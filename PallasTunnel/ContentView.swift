@@ -59,6 +59,13 @@ struct ContentView: View {
                 } catch { add("导入失败：\(error.localizedDescription)", true) }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pallasPairingImported)) { _ in
+            hasPairing = true
+            add("配对文件已导入（外部打开）", false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pallasPairingImportFailed)) { note in
+            add("导入失败：\(note.object as? String ?? "未知")", true)
+        }
         .onAppear { loadCatalog() }
     }
 
