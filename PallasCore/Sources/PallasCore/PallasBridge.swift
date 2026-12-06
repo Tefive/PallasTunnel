@@ -5,13 +5,23 @@ import CPallas
 /// 连接自动走 minimuxer 在同进程设置的假 usbmuxd（回环隧道）。
 public enum PallasBridge {
 
+    /// C 回调不能捕获上下文 → 用盒子对象经 void* 透传。
+    private final class LogBox {
+        let log: (String, Bool) -> Void
+        init(_ log: @escaping (String, Bool) -> Void) { self.log = log }
+    }
+
+    private static let cb: pallas_log_cb = { msg, isErr, ctx in
+        guard let msg = msg, let ctx = ctx else { return }
+        let box = Unmanaged<LogBox>.fromOpaque(ctx).takeUnretainedValue()
+        box.log(String(cString: msg), isErr != 0)
+    }
+
     /// 探测 mobilebackup2 服务（等价电脑版那行 Started 日志）。
     public static func probe(udid: String, log: @escaping (String, Bool) -> Void) -> Bool {
-        let cb: pallas_log_cb = { msg, isErr in
-            guard let msg = msg else { return }
-            log(String(cString: msg), isErr != 0)
-        }
-        return pallas_probe(udid, cb) == 0
+        let box = LogBox(log)
+        let ctx = Unmanaged.passUnretained(box).toOpaque()
+        return pallas_probe(udid, cb, ctx) == 0
     }
 
     /// 取 lockdown 值（Manifest.plist 的 Lockdown 字典用）。
@@ -23,14 +33,12 @@ public enum PallasBridge {
         return String(cString: out)
     }
 
-    /// 部分备份恢复。reboot=true 时设备恢复后自动重启（① 必须）。
+    /// 部分备份恢复。reboot=true 时设备恢复后自动重启（与电脑版一致）。
     @discardableResult
     public static func restore(dir: URL, udid: String, reboot: Bool,
                                log: @escaping (String, Bool) -> Void) -> Int32 {
-        let cb: pallas_log_cb = { msg, isErr in
-            guard let msg = msg else { return }
-            log(String(cString: msg), isErr != 0)
-        }
-        return pallas_restore(dir.path, udid, reboot ? 1 : 0, cb)
+        let box = LogBox(log)
+        let ctx = Unmanaged.passUnretained(box).toOpaque()
+        return pallas_restore(dir.path, udid, reboot ? 1 : 0, cb, ctx)
     }
 }

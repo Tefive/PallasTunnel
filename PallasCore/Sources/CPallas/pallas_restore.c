@@ -74,6 +74,7 @@ void plist_dict_next_item(plist_t node, plist_dict_iter iter, char **key, plist_
 #define CODE_FILE_DATA 0x0c
 
 static pallas_log_cb g_cb;
+static void *g_ctx;
 static void logmsg(int err, const char *fmt, ...) {
     if (!g_cb) return;
     char buf[1024];
@@ -81,7 +82,7 @@ static void logmsg(int err, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    g_cb(buf, err);
+    g_cb(buf, err, g_ctx);
 }
 
 static void be32(uint32_t v, char out[4]) {
@@ -126,8 +127,9 @@ int pallas_lockdown_value(const char *udid, const char *key, char **out) {
     return rc;
 }
 
-int pallas_probe(const char *udid, pallas_log_cb cb) {
+int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
     g_cb = cb;
+    g_ctx = ctx;
     idevice_t dev = NULL; lockdownd_client_t ld = NULL;
     if (open_device(udid, &dev, &ld) != 0) return -1;
     lockdownd_service_descriptor_t svc = NULL;
@@ -273,8 +275,9 @@ static void status_ok(mobilebackup2_client_t mb2) {
     plist_free(empty);
 }
 
-int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb) {
+int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb, void *ctx) {
     g_cb = cb;
+    g_ctx = ctx;
     idevice_t dev = NULL; lockdownd_client_t ld = NULL;
     if (open_device(udid, &dev, &ld) != 0) return -1;
 
