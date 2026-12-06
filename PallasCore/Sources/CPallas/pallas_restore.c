@@ -26,6 +26,9 @@ typedef struct mobilebackup2_client_int *mobilebackup2_client_t;
 typedef struct afc_client_int *afc_client_t;
 typedef struct plist_st *plist_t;
 
+/* pallas_userpref.c：从 App 内的配对文件读字符串字段（返回 malloc 副本） */
+char *pallas_pairing_string(const char *key);
+
 /* idevice / lockdown */
 int idevice_new_with_options(idevice_t *device, const char *udid, int options);
 void idevice_free(idevice_t device);
@@ -34,7 +37,9 @@ void idevice_set_debug_level(int level);
  * weak_import 亦不被链接器放行 → 一律不引用，只用 idevice 级调试。 */
 int lockdownd_client_new_with_handshake(idevice_t device, lockdownd_client_t *client, const char *label);
 int lockdownd_client_new(idevice_t device, lockdownd_client_t *client, const char *label);
-int lockdownd_start_session(lockdownd_client_t client, const char *system_buid, char **session_id, unsigned char *enable_ssl);
+/* 注意：第 2 参是 HostID（不是 SystemBUID），第 4 参是 int*（不是 unsigned char*）。
+ * v0.2.8 传错这两个参数 → 写坏栈 → 返回 505886624 并闪退。 */
+int lockdownd_start_session(lockdownd_client_t client, const char *host_id, char **session_id, int *ssl_enabled);
 void lockdownd_client_free(lockdownd_client_t client);
 int lockdownd_start_service(lockdownd_client_t client, const char *identifier, lockdownd_service_descriptor_t *service);
 void lockdownd_service_descriptor_free(lockdownd_service_descriptor_t service);
@@ -270,9 +275,19 @@ static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld)
         err = lockdownd_client_new(*dev, ld, "Pallas");
     }
     if (err != 0 || !*ld) { logmsg(1, "lockdown 建连: %d", err); idevice_free(*dev); *dev = NULL; return -1; }
+
+    /* StartSession：第 2 参是 HostID。优先用配对文件里的 HostID（与电脑侧一致），
+     * 读不到再退回 Swift 传进来的 BUID 兜底，保证不会因为空指针直接失败。 */
+    char *host_id = pallas_pairing_string("HostID");
+    if (!host_id) {
+        const char *env_host = getenv("PALLAS_HOST_ID");
+        if (env_host && env_host[0]) host_id = strdup(env_host);
+    }
+    logmsg(0, "StartSession 使用 HostID=%s", host_id ? host_id : "(空)");
     char *session_id = NULL;
-    unsigned char ssl = 0;
-    err = lockdownd_start_session(*ld, g_system_buid[0] ? g_system_buid : NULL, &session_id, &ssl);
+    int ssl = 0;
+    err = lockdownd_start_session(*ld, host_id ? host_id : "", &session_id, &ssl);
+    if (host_id) free(host_id);
     if (session_id) free(session_id);
     if (err != 0) {
         logmsg(1, "StartSession: %d（配对记录是否仍被本机信任？）", err);
@@ -280,7 +295,7 @@ static int open_device(const char *udid, idevice_t *dev, lockdownd_client_t *ld)
         idevice_free(*dev); *dev = NULL;
         return -1;
     }
-    logmsg(0, "StartSession 成功（跳过 ValidatePair，SSL=%d）", (int)ssl);
+    logmsg(0, "StartSession 成功（跳过 ValidatePair，SSL=%d）", ssl);
     return 0;
 }
 

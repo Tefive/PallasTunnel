@@ -355,7 +355,13 @@ final class TunnelProbe {
             while !TunnelProbe.shared.tunnelUp() && waited < 8 {
                 Thread.sleep(forTimeInterval: 1); waited += 1
             }
-            lg("隧道检查：tunnel=\(TunnelProbe.shared.tunnelUp())（v0.2.8 直连 lockdown，不等 muxer）", false)
+            // v0.2.9：库里开 TLS 必须能读到配对记录，缺文件就没必要往下试
+            let missingPairing = !TunnelProbe.shared.hasPairing
+            lg("隧道检查：tunnel=\(TunnelProbe.shared.tunnelUp())  配对文件=\(TunnelProbe.shared.hasPairing ? "在" : "缺失")", missingPairing)
+            if missingPairing {
+                lg("配对文件没了（重装会清空 Documents）：把 pallas.mobiledevicepairing 存进「文件 → 我的 iPhone → Pallas Tunnel」，或从微信直接「用其他应用打开」导进来，再点 ②", true)
+                return
+            }
             setenv("PALLAS_PEER_IP", "10.7.0.1", 1)
             if PallasBridge.probe(udid: udid, log: lg) {
                 lg("探测通过：可以执行写入", false)

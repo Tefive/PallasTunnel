@@ -21,13 +21,24 @@ struct PallasTunnelApp: App {
         PallasMux.shared.startEarly()
         print("[Pallas] usbmuxd 固定为 \(PallasMux.socketAddress)（应用启动即监听）")
 
-        // v0.2.8：库里开 TLS 要读“宿主配对记录”，默认路径 /var/db/Apple/Lockdown 在 iOS 沙箱里
-        // 根本不存在。我们把 userpref 的读取改成从 App 容器来（见 pallas_userpref.c）。
+        // v0.2.9：重装会把 Documents 里的配对文件一起清掉（容器 UUID 变了）。
+        // ① 若构建时注入了配对文件（包内 Resources），先自动搬到 Documents；
+        // ② 再扫一遍 Documents，把任何 *.mobiledevicepairing 认领成标准名。
+        if !TunnelProbe.shared.hasPairing,
+           let bundled = Bundle.main.path(forResource: "pallas", ofType: "mobiledevicepairing") {
+            try? FileManager.default.copyItem(atPath: bundled, toPath: TunnelProbe.shared.pairingPath)
+            print("[Pallas] 已从 App 包内释放配对文件")
+        }
+        if !TunnelProbe.shared.hasPairing { _ = TunnelProbe.shared.scanDocuments() }
         let ldir = docs.appendingPathComponent("lockdown").path
         try? FileManager.default.createDirectory(atPath: ldir, withIntermediateDirectories: true)
         setenv("PALLAS_PAIRING_PATH", TunnelProbe.shared.pairingPath, 1)
         setenv("PALLAS_LOCKDOWN_DIR", ldir, 1)
-        print("[Pallas] 配对记录路径=\(TunnelProbe.shared.pairingPath) 存在=\(TunnelProbe.shared.hasPairing)")
+        print("[Pallas] 配对记录=\(TunnelProbe.shared.pairingPath) 存在=\(TunnelProbe.shared.hasPairing)")
+        if !TunnelProbe.shared.hasPairing {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: docs.path))?.joined(separator: ", ") ?? "读取失败"
+            print("[Pallas] Documents 内容：\(names)")
+        }
     }
 
     var body: some Scene {

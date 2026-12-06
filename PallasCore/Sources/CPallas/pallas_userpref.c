@@ -26,6 +26,37 @@ typedef void *plist_t;
 /* libplist（同包里已链接）。2.3 起多一个 format 出参；老版本只吃 3 个参数，
  * 多传一个寄存器参数对 ABI 无害，返回值一律不看，只判出参是否为空。 */
 void plist_from_memory(const char *data, uint32_t len, plist_t *plist, void *format);
+plist_t plist_dict_get_item(plist_t dict, const char *key);
+void plist_get_string_val(plist_t node, char **val);
+void plist_free(plist_t plist);
+
+/* 从 App 内的配对文件里取一个字符串字段（HostID / SystemBUID 等）。
+ * 返回 malloc 出来的副本，调用方负责 free；读不到返回 NULL。 */
+char *pallas_pairing_string(const char *key) {
+    if (!key) return NULL;
+    const char *path = getenv("PALLAS_PAIRING_PATH");
+    if (!path || !path[0]) return NULL;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long n = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (n <= 0 || n > 1024 * 1024) { fclose(fp); return NULL; }
+    char *buf = (char *)malloc((size_t)n);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1, (size_t)n, fp);
+    fclose(fp);
+    if (got != (size_t)n) { free(buf); return NULL; }
+    plist_t pl = NULL;
+    plist_from_memory(buf, (uint32_t)n, &pl, NULL);
+    free(buf);
+    if (!pl) return NULL;
+    char *out = NULL;
+    plist_t node = plist_dict_get_item(pl, key);
+    if (node) plist_get_string_val(node, &out);
+    plist_free(pl);
+    return out;
+}
 
 static const char *g_cfg_dir = NULL;
 
@@ -37,10 +68,16 @@ const char *userpref_get_config_dir(void) {
     return g_cfg_dir;
 }
 
-/* 我们始终由 Swift 显式传 SystemBUID，这个读取接口用不到 */
+/* 库自己会调这个来取 SystemBUID 放进 StartSession 请求里，
+ * 沙箱里读 /var/db 必失败 → 改成从 App 配对文件取。 */
 int userpref_read_system_buid(char **system_buid) {
-    if (system_buid) *system_buid = NULL;
-    return -1;
+    if (!system_buid) return -1;
+    *system_buid = pallas_pairing_string("SystemBUID");
+    if (!*system_buid) {
+        fprintf(stderr, "[Pallas/userpref] 配对文件里没有 SystemBUID\n");
+        return -1;
+    }
+    return 0;
 }
 
 /* 关键：把 App 里的配对文件读成 plist 交回库 */

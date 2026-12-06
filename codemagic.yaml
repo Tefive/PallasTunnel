@@ -83,6 +83,15 @@ workflows:
           open(p, "w").write(s.replace(old, new, 1))
           print("patched retargetUsbmuxdAddr OK")
           PY
+      - name: 注入配对文件（可选，来自环境变量 PALLAS_PAIRING_B64）
+        script: |
+          if [ -n "$PALLAS_PAIRING_B64" ]; then
+            printf '%s' "$PALLAS_PAIRING_B64" | base64 -d > PallasTunnel/pallas.mobiledevicepairing
+            ls -l PallasTunnel/pallas.mobiledevicepairing
+            echo "pairing file injected"
+          else
+            echo "PALLAS_PAIRING_B64 未设置：跳过（App 需手动导入配对文件）"
+          fi
       - name: 生成工程
         script: xcodegen generate
       - name: 编译

@@ -111,7 +111,11 @@ struct RestoreEngine {
             log("UDID 未取到：先点「① 起 muxer」", true)
             return
         }
-        // v0.2.8：写入也不再依赖假 usbmuxd（C 侧自造网络设备直连 10.7.0.1:62078）
+        // v0.2.9：写入同样要读配对记录开 TLS
+        guard TunnelProbe.shared.hasPairing else {
+            log("配对文件缺失（重装会清空 Documents）：先导回 pallas.mobiledevicepairing 再跑", true)
+            return
+        }
         guard TunnelProbe.shared.tunnelUp() else {
             log("未检测到隧道：先连 LocalDevVPN，再跑 ①/②", true)
             return
