@@ -29,6 +29,17 @@ struct RestoreEngine {
             File(domain: "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles",
                  path: "Library/ConfigurationProfiles/CloudConfigurationDetails.plist",
                  data: Data(base64Encoded: PallasConstants.superviseCloudConfigB64) ?? Data()),
+            // v0.3.24：把"设置向导已完成"重新写回去。只写这几个键，不碰客户其它偏好。
+            // 为什么必须有它：恢复结束时机（开机落盘那一刻）系统会记一笔"本机来自备份恢复"，
+            // 这个状态没有落定成 SetupDone，就每次开机都重走一遍引导。
+            // 0.3.20 之后一直没写，所以向导反复出现；正常工具都会收这个尾。
+            File(domain: "HomeDomain",
+                 path: "Library/Preferences/com.apple.purplebuddy.plist",
+                 data: BackupBuilder.px([
+                    "SetupDone": true,
+                    "BuddyDone": true,
+                    "SetupState": "SetupDone",
+                 ])),
         ]
     }
 
