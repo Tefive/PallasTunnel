@@ -378,12 +378,17 @@ static const char *peer_ip(void) {
     return (p && p[0]) ? p : "10.7.0.1";
 }
 
-/* ---- v0.3.10：服务端口只在设备本机回环上监听 ----
- * 真机 09:18 的证据：同一份配对，lockdown(62078) 经隧道 10.7.0.1 TLS 秒过，
- * 而 backup2 拿到的 63337/63376/… 经 10.7.0.1 一律「TCP 可连但 TLS 晾 10 秒后被
- * reset」→ client_new -256。同一个「连上但无回包」的签名还出现在 10.7.0.1:27015。
- * 结论：隧道地址只映射了 62078，其余端口是空壳；服务必须连回环 127.0.0.1:port。
- * SideStore/minimuxer 也是这么做的：lockdown 借隧道绕沙盒，服务走回环。 */
+/* ---- v0.3.11：服务端口的正确地址是「设备自己的 Wi-Fi IPv4」----
+ * v0.3.10 把服务连到 127.0.0.1，结果设备当场 RST（回环上那层 socket 只认外来主机）。
+ * 电脑侧实测（pymobiledevice3 mobdev2 走 mDNS）：不插线，直连 192.168.1.31 上的
+ * backup2 端口，设备立刻回 DLMessageVersionExchange。说明服务端口监听在 Wi-Fi 地址上。
+ * 所以手机端也照这个来：优先本机 Wi-Fi IPv4（Swift 传 PALLAS_SVC_IP），
+ * 其次 127.0.0.1，最后才是隧道对端（留取证）。 */
+static const char *svc_ip(void) {
+    const char *p = getenv("PALLAS_SVC_IP");
+    return (p && p[0]) ? p : NULL;
+}
+
 static idevice_t service_dev_for(idevice_t dev, const char *udid, const char *host) {
     if (!dev) return dev;
     struct pallas_idevice *d = (struct pallas_idevice *)dev;
@@ -487,10 +492,14 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
         return -1;
     }
     logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d）", svc.port, (int)svc.ssl_enabled);
-    /* v0.3.10：自查也换成回环——服务端口不监听在隧道地址上 */
-    int pe = tcp_probe("127.0.0.1", svc.port);
-    logmsg(pe == 0 ? 0 : 1, "服务端口自查 127.0.0.1:%u → %s", svc.port,
-           pe == 0 ? "可连" : strerror(pe));
+    /* v0.3.11：自查按 ③ 的真实顺序来（本机 Wi-Fi IP → 回环） */
+    const char *hosts2[2] = { svc_ip(), "127.0.0.1" };
+    for (int i = 0; i < 2; i++) {
+        if (!hosts2[i]) continue;
+        int pe = tcp_probe(hosts2[i], svc.port);
+        logmsg(pe == 0 ? 0 : 1, "服务端口自查 %s:%u → %s", hosts2[i], svc.port,
+               pe == 0 ? "可连" : strerror(pe));
+    }
     free(svc.identifier);
     pallas_ld_close(sess); release_dev(dev);
     return 0;
@@ -647,7 +656,11 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     /* v0.3.10：前 3 次连回环（服务端口真实监听地址），后 2 次回落到隧道地址，
      * 万一是别的情况还能留一次旧路径的取证。 */
     for (int att = 0; att < 5 && !mb2; att++) {
-        const char *host = (att < 3) ? "127.0.0.1" : peer_ip();
+        /* v0.3.11 顺序：本机 Wi-Fi IPv4（实测电脑侧可通）→ 回环 → 隧道，各留取证 */
+        const char *host;
+        if (att < 2 && svc_ip()) host = svc_ip();
+        else if (att < 3) host = "127.0.0.1";
+        else host = peer_ip();
         pallas_svc_t svc;
         err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
         if (err != 0) {

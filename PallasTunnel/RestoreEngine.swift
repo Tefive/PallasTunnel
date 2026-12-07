@@ -127,6 +127,16 @@ struct RestoreEngine {
             return
         }
         setenv("PALLAS_PEER_IP", TunnelProbe.chosenPeer, 1)
+        // v0.3.11：服务端口（AFC/backup2）与 lockdown 的监听地址不同。
+        // 电脑侧实测：插 USB 走 usbmuxd 通；同一 Wi-Fi 下直连本机 Wi-Fi 地址也能通
+        // （pymobiledevice3 的 mobdev2 路径返回 DLMessageVersionExchange），
+        // 而 127.0.0.1 会被设备当场 RST、隧道地址 10.7.0.1 是空壳。
+        // 所以这里把本机 Wi-Fi IPv4 交给 C 侧，③ 优先连它。
+        let wifiIP = TunnelProbe.localIPv4s().first { ip in
+            ip.hasPrefix("192.168.") || ip.hasPrefix("10.") && !ip.hasPrefix("10.7.") || ip.hasPrefix("172.")
+        } ?? ""
+        setenv("PALLAS_SVC_IP", wifiIP, 1)
+        log("服务端口将走：\(wifiIP.isEmpty ? "(未取到本机 IPv4，回退 127.0.0.1)" : wifiIP)", false)
         let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
             DispatchQueue.main.async { log(msg, err) }
         }
