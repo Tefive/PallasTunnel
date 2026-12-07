@@ -26,6 +26,12 @@ struct RestoreEngine {
             // v0.3.21：不再写 purplebuddy——BackupAgent2 在恢复结束时会自己把它的
             // SetupState/RestoreState 改成 RestoredFromiTunesBackup，我们写进去的会被覆盖；
             // 而覆盖客户的偏好文件正是"恢复完权限/设置被打回默认"的来源，所以干脆不碰它。
+            // v0.3.27：两处都写。系统真正读取的是用户域里的这一份
+            // （HomeDomain/Library/ConfigurationProfiles/CloudConfigurationDetails.plist），
+            // 只写系统共享容器时文件落地了但设备根本不读，状态一直是 IsSupervised=false。
+            File(domain: "HomeDomain",
+                 path: "Library/ConfigurationProfiles/CloudConfigurationDetails.plist",
+                 data: Data(base64Encoded: PallasConstants.superviseCloudConfigB64) ?? Data()),
             File(domain: "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles",
                  path: "Library/ConfigurationProfiles/CloudConfigurationDetails.plist",
                  data: Data(base64Encoded: PallasConstants.superviseCloudConfigB64) ?? Data()),
