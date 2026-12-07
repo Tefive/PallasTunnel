@@ -125,6 +125,35 @@ struct BackupBuilder {
 
     // MARK: - v0.3.17：Manifest.db（iOS 10+ 恢复的真清单）
 
+    /// 诊断：每行 file 列的实际字节数（0 = 归档没生成出来，设备会一行都不认）
+    static func manifestRowDebug(_ dbURL: URL) -> [String] {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }
+            return ["打不开 Manifest.db"]
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db,
+            "SELECT domain, relativePath, flags, length(file), substr(file,1,4) FROM Files",
+            -1, &stmt, nil) == SQLITE_OK else { return ["查询失败"] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let domain = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? "?"
+            let path = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            let flags = sqlite3_column_int(stmt, 2)
+            let len = sqlite3_column_int(stmt, 3)
+            var head = ""
+            if let raw = sqlite3_column_blob(stmt, 4), sqlite3_column_bytes(stmt, 4) > 0 {
+                let ptr = raw.assumingMemoryBound(to: UInt8.self)
+                head = (0..<min(4, Int(sqlite3_column_bytes(stmt, 4)))).map { String(format: "%02x", ptr[$0]) }.joined()
+            }
+            out.append("\(domain.prefix(12))… | \(path.isEmpty ? "(域根)" : path) | flags \(flags) | blob \(len) | \(head)")
+        }
+        return out
+    }
+
     // MARK: - v0.3.19：Manifest.db 的 file 列（NSKeyedArchiver / MBFile）
 
     /// 一行 file 列的归档数据（真机备份同构：$archiver=NSKeyedArchiver，$version=100000）
@@ -157,6 +186,16 @@ struct BackupBuilder {
             throw NSError(domain: "Pallas.ManifestDB", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: msg])
         }
+        // v0.3.22：这一步是整条链路的命门。真机备份的 Manifest.db 里 user_version=2，
+        // 缺了它设备读完库一个数据文件都不来要（日志表现为要完 Info.plist 就沉默），
+        // 于是"恢复成功"却什么都没写进设备。电脑端 A/B 实测：只加这一句就恢复索要。
+        _ = sqlite3_exec(db, """
+            PRAGMA user_version = 2;
+            CREATE TABLE IF NOT EXISTS Properties (key TEXT PRIMARY KEY, value BLOB);
+            CREATE INDEX IF NOT EXISTS FilesDomainIdx ON Files(domain);
+            CREATE INDEX IF NOT EXISTS FilesRelativePathIdx ON Files(relativePath);
+            CREATE INDEX IF NOT EXISTS FilesFlagsIdx ON Files(flags);
+            """, nil, nil, nil)
         var stmt: OpaquePointer?
         let sql = "INSERT OR REPLACE INTO Files (fileID, domain, relativePath, flags, file) VALUES (?,?,?,?,?)"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {

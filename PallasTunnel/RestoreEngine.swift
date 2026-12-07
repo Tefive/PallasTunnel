@@ -96,6 +96,10 @@ struct RestoreEngine {
                 let rows = BackupBuilder.manifestRowCount(dir.appendingPathComponent("Manifest.db"))
                 let items = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
                 lg("备份目录自查：\(items.count) 个文件，Manifest.db 行数 \(rows)", rows <= 0)
+                // v0.3.22：逐行看 file 列到底写进去多少字节（0 字节 = 设备一行都不会认）
+                for line in BackupBuilder.manifestRowDebug(dir.appendingPathComponent("Manifest.db")) {
+                    lg("清单行 \(line)", false)
+                }
                 restoreSession(dir: dir, label: label, log: lg)
                 try? FileManager.default.removeItem(at: dir)
             } catch {
@@ -105,13 +109,20 @@ struct RestoreEngine {
     }
 
     /// 设备信息（Manifest.plist 的 Lockdown 字典）：优先用经隧道取回的真值。
+    /// v0.3.22：只留三个键。以前把隧道取回的完整 lockdown（含 PasswordProtected/UsingPasscode/EscrowBag）
+    /// 原样塞进去，设备会判成"加密备份"与 IsEncrypted=false 冲突，于是读完 Manifest.db 一个文件都不来要。
+    /// 电脑端对照实验里能通的样例，Lockdown 都只有这三项。
     private static func lockdownInfo() -> [String: String] {
-        if let ld = lockdown, !ld.isEmpty { return ld }
-        return [
+        var out: [String: String] = [
             "ProductType": DeviceInfo.productType,
             "ProductVersion": DeviceInfo.osVersion,
-            "HardwareModel": DeviceInfo.hardwareModel,
         ]
+        if let ld = lockdown {
+            for k in ["ProductType", "ProductVersion", "BuildVersion"] {
+                if let v = ld[k], !v.isEmpty { out[k] = v }
+            }
+        }
+        return out
     }
 
     /// mobilebackup2 恢复对话（等价 idevicebackup2 restore --system --skip-apps）。
