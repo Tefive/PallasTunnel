@@ -92,6 +92,10 @@ struct RestoreEngine {
                 for f in files {
                     lg("· \(f.domain) | \(f.path) | \(f.data.count) 字节", false)
                 }
+                // v0.3.18 诊断：清单行数为 0 时设备不会来要任何数据文件（症状＝重启了但没监管）
+                let rows = BackupBuilder.manifestRowCount(dir.appendingPathComponent("Manifest.db"))
+                let items = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+                lg("备份目录自查：\(items.count) 个文件，Manifest.db 行数 \(rows)", rows <= 0)
                 restoreSession(dir: dir, label: label, log: lg)
                 try? FileManager.default.removeItem(at: dir)
             } catch {

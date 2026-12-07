@@ -683,11 +683,14 @@ static void handle_send_files(mobilebackup2_client_t mb2, plist_t message, const
     plist_t files = plist_array_get_item(message, 1);
     uint32_t cnt = files ? plist_array_get_size(files) : 0;
     int multi = 0;
+    /* v0.3.18：把设备到底来要了哪些文件打出来（行数为 0 的话这里一次都不会出现） */
+    logmsg(0, "DownloadFiles：设备要 %u 个文件", cnt);
     for (uint32_t i = 0; i < cnt; i++) {
         plist_t item = plist_array_get_item(files, i);
         char *rel = NULL;
         plist_get_string_val(item, &rel);
         if (!rel) continue;
+        logmsg(0, "  要 %s", rel);
         int rc = send_file(mb2, dir, rel, &multi);
         free(rel);
         if (rc != 0) break;

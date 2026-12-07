@@ -98,6 +98,23 @@ struct BackupBuilder {
         return out
     }
 
+    /// 诊断：Manifest.db 里到底写进去几行（0 行 = 设备拿到清单也不会来要文件）
+    static func manifestRowCount(_ dbURL: URL) -> Int {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }
+            return -1
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM Files", -1, &stmt, nil) == SQLITE_OK else {
+            return -2
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return -3 }
+        return Int(sqlite3_column_int(stmt, 0))
+    }
+
     // MARK: - v0.3.17：Manifest.db（iOS 10+ 恢复的真清单）
 
     /// 设备恢复时按顺序要 Status.plist → Manifest.plist → Manifest.db，
