@@ -49,11 +49,12 @@ public enum PallasBridge {
     }
 
     /// 部分备份恢复。reboot=true 时设备恢复后自动重启（与电脑版一致）。
+    /// system=true 走系统域；false 走用户域（v0.3.30 新增，域与重启是两个独立维度）。
     @discardableResult
-    public static func restore(dir: URL, udid: String, reboot: Bool,
+    public static func restore(dir: URL, udid: String, reboot: Bool, system: Bool = true,
                                log: @escaping (String, Bool) -> Void) -> Int32 {
         let box = LogBox(log)
         let ctx = Unmanaged.passUnretained(box).toOpaque()
-        return pallas_restore(dir.path, udid, reboot ? 1 : 0, cb, ctx)
+        return pallas_restore(dir.path, udid, reboot ? 1 : 0, system ? 1 : 0, cb, ctx)
     }
 }

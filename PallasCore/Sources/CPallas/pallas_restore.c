@@ -772,7 +772,7 @@ static void status_ok(mobilebackup2_client_t mb2) {
     plist_free(empty);
 }
 
-int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb, void *ctx) {
+int pallas_restore(const char *backup_dir, const char *udid, int reboot, int system, pallas_log_cb cb, void *ctx) {
     g_cb = cb;
     g_ctx = ctx;
     idevice_t dev = NULL; void *sess = NULL;
@@ -834,7 +834,7 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     logmsg(0, "协议版本 %.1f", remote);
 
     plist_t opts = plist_new_dict();
-    plist_dict_set_item(opts, "RestoreSystemFiles", plist_new_bool(1));
+    plist_dict_set_item(opts, "RestoreSystemFiles", plist_new_bool(system ? 1 : 0));
     plist_dict_set_item(opts, "RestoreShouldReboot", plist_new_bool(reboot ? 1 : 0));
     plist_dict_set_item(opts, "RestoreDontCopyBackup", plist_new_bool(1));
     /* v0.3.25：这里必须是 0。传 1 时设备走"保留现有设置"分支，清单里的文件一个都不恢复

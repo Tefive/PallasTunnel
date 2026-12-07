@@ -35,7 +35,10 @@ int pallas_lockdown_value(const char *udid, const char *key, char **out);
 
 /// 部分备份恢复（等价 idevicebackup2 restore --system --skip-apps）。
 /// reboot != 0 时恢复后设备自动重启。返回 0 成功。
-int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_log_cb cb, void *ctx);
+/* system=1 走系统域（--system），system=0 走用户域。
+ * v0.3.30：域这一维与 reboot 是独立的两条轴，系统域+重启时设备不来要文件，
+ * 需要用户域+重启这条从没走过的组合。 */
+int pallas_restore(const char *backup_dir, const char *udid, int reboot, int system, pallas_log_cb cb, void *ctx);
 
 /// v0.2.1：设置配对记录里的 SystemBUID（StartSession 用），跳过 ValidatePair 的前提。
 void pallas_set_system_buid(const char *buid);
