@@ -167,13 +167,19 @@ struct RestoreEngine {
         } ?? ""
         setenv("PALLAS_SVC_IP", wifiIP, 1)
         log("服务端口将走：\(wifiIP.isEmpty ? "(未取到本机 IPv4，回退 127.0.0.1)" : wifiIP)", false)
-        let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
+        // v0.3.26：不再请求设备自动重启。带重启时设备会走系统恢复通道，卡在
+        // "Waiting for notification from SpringBoard that it's ready for a restore"
+        // （真机 syslog 实测）→ 一个数据文件都不来要。改成不请求重启，文件先正常
+        // 传进暂存区，由用户手动重启来提交，这条路上电脑端已实测能传完文件。
+        let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: false) { msg, err in
             // v0.3.19：③ 的 C 日志以前同样只进界面，日志文件里查不到，这里补 print
             print("[Pallas] \(err ? "ERR" : "OK") \(msg)")
             DispatchQueue.main.async { log(msg, err) }
         }
         if rc != 0 {
             log("\(label) 恢复会话返回码 \(rc)", true)
+        } else {
+            log("\(label) 完成：文件已交给设备，请手动重启手机让它落地", false)
         }
     }
 }
