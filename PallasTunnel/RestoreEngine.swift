@@ -21,27 +21,16 @@ struct RestoreEngine {
 
     static func superviseFiles(org: String = "Pallas") -> [File] {
         [
-            // v0.3.19：域名走真实备份里的 SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles，
-            // 键值补齐监督配置的必要字段（ConfigurationSource=2 才被当成"受监督"，
-            // AllowPairing 必须 true，否则设备会把配对记录一并抹掉）。
+            // v0.3.20：直接写设备认的那份完整云端配置（2.4KB，含监管证书与 84 项 SkipSetup）。
+            // 电脑端实测：自己另造精简 dict 会被系统丢掉，必须用这份。
             File(domain: "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles",
                  path: "Library/ConfigurationProfiles/CloudConfigurationDetails.plist",
-                 data: BackupBuilder.px([
-                    "IsSupervised": true,
-                    "IsMandatory": true,
-                    "OrganizationName": org,
-                    "OrganizationMagic": "6F1D0A2E-8C3B-4B77-9A51-2E9C4D7B5A10",
-                    "ConfigurationSource": 2,
-                    "ConfigurationWasApplied": true,
-                    "CloudConfigurationUIComplete": true,
-                    "PostSetupProfileWasInstalled": true,
-                    "AllowPairing": true,
-                    "SkipSetup": PallasConstants.skipSetup,
-                 ])),
+                 data: Data(base64Encoded: PallasConstants.superviseCloudConfigB64) ?? Data()),
             File(domain: "HomeDomain",
                  path: "Library/Preferences/com.apple.purplebuddy.plist",
                  data: BackupBuilder.px([
-                    "SetupDone": true, "SetupFinishedAllSteps": true, "UserChoseLanguage": true,
+                    "SetupDone": true, "SetupFinishedAllSteps": true,
+                    "UserChoseLanguage": true, "BuddyDone": true,
                  ])),
         ]
     }
