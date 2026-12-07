@@ -129,7 +129,7 @@ struct RestoreEngine {
                 // v0.3.18 诊断：清单行数为 0 时设备不会来要任何数据文件（症状＝重启了但没监管）
                 let rows = BackupBuilder.manifestRowCount(dir.appendingPathComponent("Manifest.db"))
                 let items = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-                lg("备份目录自查：\(items.count) 个文件，Manifest.db 行数 \(rows)", rows <= 0)
+                lg("备份目录自查：\(items.count) 个文件，Manifest.db 行数 \(rows)", rows <= 0 && !files.isEmpty)
                 // v0.3.22：逐行看 file 列到底写进去多少字节（0 字节 = 设备一行都不会认）
                 for line in BackupBuilder.manifestRowDebug(dir.appendingPathComponent("Manifest.db")) {
                     lg("清单行 \(line)", false)
@@ -138,8 +138,19 @@ struct RestoreEngine {
                 for line in BackupBuilder.manifestBlobCheck(dir.appendingPathComponent("Manifest.db")) {
                     lg("归档自查 \(line)", false)
                 }
-                restoreSession(dir: dir, label: label, log: lg)
+                // 阶段一（不请求重启）：此时系统不会进入"恢复模式"，不会杀 App，
+                // 设备会把 3 个文件全部收下并存进 /private/var/.backup.i 暂存区。
+                restoreSession(dir: dir, label: label, reboot: false, log: lg)
                 try? FileManager.default.removeItem(at: dir)
+
+                // 阶段二（请求重启、清单为空）：设备进入恢复模式会杀掉本 App，但那时
+                // 它已经没有任何文件要向我们索取，于是自己走完收尾：把暂存区换成正式文件、
+                // 然后按 RestoreShouldReboot 重启。这一段不需要我们活着。
+                lg("预置完成，开始第二阶段：让设备自己提交暂存区", false)
+                let commitDir = try BackupBuilder.build(files: [], lockdown: lockdownInfo(), udid: udid)
+                lg("空清单目录：\(commitDir.lastPathComponent)", false)
+                restoreSession(dir: commitDir, label: "提交", reboot: true, log: lg)
+                try? FileManager.default.removeItem(at: commitDir)
             } catch {
                 lg("构造备份失败：\(error.localizedDescription)", true)
             }
@@ -164,8 +175,9 @@ struct RestoreEngine {
     }
 
     /// mobilebackup2 恢复对话（等价 idevicebackup2 restore --system --skip-apps）。
-    /// 电脑版每次 restore 后都等设备重启（_reboot_wait），这里保持一致：reboot=true。
-    private static func restoreSession(dir: URL, label: String, log: @escaping Log) {
+    /// v0.3.29：reboot 由调用方给——阶段一必须不请求重启（否则 App 会被杀），
+    /// 阶段二故意请求重启（设备自己收尾、把暂存区落盘）。
+    private static func restoreSession(dir: URL, label: String, reboot: Bool, log: @escaping Log) {
         guard let udid = udid else {
             log("UDID 未取到：先点「① 起 muxer」", true)
             return
@@ -190,18 +202,18 @@ struct RestoreEngine {
         } ?? ""
         setenv("PALLAS_SVC_IP", wifiIP, 1)
         log("服务端口将走：\(wifiIP.isEmpty ? "(未取到本机 IPv4，回退 127.0.0.1)" : wifiIP)", false)
-        // v0.3.28：恢复时恢复"由设备在完成后自行重启"，因为暂存区里的文件只有走这条
-        // 路径才会在开机时真正落盘（0.3.26 实测：不请求重启时文件传完但重启后不落地、
-        // 向导照样重来）。之前卡住的原因是本 App 被切到后台冻结，现已在上面加后台任务。
-        let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
+        // v0.3.29：阶段一 reboot=false（不惊动系统、不杀 App）；阶段二 reboot=true（设备自收尾）
+        let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: reboot) { msg, err in
             // v0.3.19：③ 的 C 日志以前同样只进界面，日志文件里查不到，这里补 print
             print("[Pallas] \(err ? "ERR" : "OK") \(msg)")
             DispatchQueue.main.async { log(msg, err) }
         }
         if rc != 0 {
             log("\(label) 恢复会话返回码 \(rc)", true)
+        } else if reboot {
+            log("\(label) 已交给设备：它会自己完成收尾并自动重启", false)
         } else {
-            log("\(label) 完成：文件已交给设备，请手动重启手机让它落地", false)
+            log("\(label) 完成：文件已进设备暂存区", false)
         }
     }
 }
