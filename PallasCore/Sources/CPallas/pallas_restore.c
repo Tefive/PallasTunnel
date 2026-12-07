@@ -44,6 +44,7 @@ int pallas_ld_open(idevice_t dev, void **sess);
 int pallas_ld_start_service(void *sess, const char *name, pallas_svc_t *out);
 int pallas_ld_get_string(void *sess, const char *key, char **out);
 void pallas_ld_close(void *sess);
+int pallas_svc_tls_probe(void *device, pallas_svc_t *svc);
 
 /* mobilebackup2 */
 int mobilebackup2_client_new(idevice_t device, void *service, mobilebackup2_client_t *client);
@@ -501,6 +502,34 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
                pe == 0 ? "可连" : strerror(pe));
     }
     free(svc.identifier);
+
+    /* v0.3.12：服务分级探测
+     * 目的：判定 iOS 对本机自连是「一律拒绝」还是「按服务分级」。
+     * 若 AFC / installation_proxy 在 127.0.0.1 上能过 TLS、只有 backup2 被拒，
+     * 就说明是服务级准入，手机单机彻底没戏；若三个都被拒，则 SideStore 走的另有门道。 */
+    static const char *matrix[] = {
+        "com.apple.afc",
+        "com.apple.mobile.installation_proxy",
+        "com.apple.mobilebackup2",
+        NULL
+    };
+    for (int si = 0; matrix[si]; si++) {
+        for (int hi = 0; hi < 2; hi++) {
+            const char *host = (hi == 0) ? "127.0.0.1" : svc_ip();
+            if (!host) continue;
+            pallas_svc_t s2;
+            if (pallas_ld_start_service(sess, matrix[si], &s2) != 0) {
+                logmsg(1, "分级探测 %s 启动失败", matrix[si]);
+                continue;
+            }
+            idevice_t sd = service_dev_for(dev, udid, host);
+            int rc = pallas_svc_tls_probe(sd, &s2);
+            logmsg(rc == 0 ? 0 : 1, "分级探测 %s @ %s:%u → %s",
+                   matrix[si], host, s2.port, rc == 0 ? "TLS 通（可达）" : "被拒");
+            free(s2.identifier);
+        }
+    }
+
     pallas_ld_close(sess); release_dev(dev);
     return 0;
 }

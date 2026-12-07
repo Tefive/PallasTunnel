@@ -23,6 +23,10 @@ typedef struct pallas_svc {
 /// 返回 0 成功，非 0 失败码。
 int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx);
 
+/// v0.3.12：服务分级探测——给定设备与服务描述符建立连接（含 TLS），0 表示通。
+/// 用来判定「本机自连一律被拒」vs「按服务分级」。不释放客户端（半初始化 free 会 abort）。
+int pallas_svc_tls_probe(void *device, pallas_svc_t *svc);
+
 /// 取 lockdown 值（malloc 字符串，调用方 free）。返回 0 成功。
 int pallas_lockdown_value(const char *udid, const char *key, char **out);
 

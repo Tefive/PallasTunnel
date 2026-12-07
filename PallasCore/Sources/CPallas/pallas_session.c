@@ -185,3 +185,21 @@ int pallas_ld_get_string(void *sess, const char *key, char **out) {
 void pallas_ld_close(void *sess) {
     if (sess) property_list_service_client_free(sess);
 }
+
+/* v0.3.12：服务分级探测
+ * 只做一件事：按给定的服务描述符建立连接（含 TLS），成功返回 0。
+ * 用来区分「本机自连一律被拒」和「按服务分级（AFC 放行、backup2 拒绝）」。
+ * 注意：无论成败都不调用库的 free——半初始化态 free 会 abort（真机 .ips 证实）。 */
+int pallas_svc_tls_probe(void *device, pallas_svc_t *svc) {
+    idevice_t dev = (idevice_t)device;
+    if (!dev || !svc) return -1;
+    void *plsc = NULL;
+    int err = property_list_service_client_new(dev, svc, &plsc);
+    if (err != 0 || !plsc) {
+        ldlog("探测 %s -> 连接/TLS 失败: %d", svc->identifier ? svc->identifier : "?", err);
+        return -1;
+    }
+    ldlog("探测 %s -> 连接/TLS 成功", svc->identifier ? svc->identifier : "?");
+    return 0;
+}
+
