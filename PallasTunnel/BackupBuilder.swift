@@ -45,8 +45,9 @@ struct BackupBuilder {
     /// files → 最小备份目录（Manifest.mbdb / Info / Status / Manifest.plist + sha1 命名的数据文件）
     /// lockdown：设备信息字典（经隧道 lockdown GetValue 取得；nil 时用空字典，与电脑版降级行为一致）
     /// keybag：nil 用内置模板（iPhone 实测可用）；iPad 需探针会话取本机 keybag（二期）
+    /// udid：数据文件要按「<UDID>/<前两位>/<fileID>」摆放——设备来要的就是这个相对路径（v0.3.19 真机对照实验结论）
     static func build(files: [File], lockdown: [String: String]? = nil,
-                      keybag: Data? = nil) throws -> URL {
+                      keybag: Data? = nil, udid: String? = nil) throws -> URL {
         let out = FileManager.default.temporaryDirectory
             .appendingPathComponent("PallasBackup-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -86,6 +87,13 @@ struct BackupBuilder {
 
             let name = hex(sha1(Data((mapped + "-" + f.path).utf8)))
             try f.data.write(to: out.appendingPathComponent(name))
+            // v0.3.19：设备来要数据文件时带的是「<UDID>/<前两位>/<fileID>」，
+            // 只有放在这个相对路径下它才找得到（放根目录会被直接跳过 → 重启没监管）
+            if let udid, !udid.isEmpty {
+                let deep = out.appendingPathComponent(udid).appendingPathComponent(String(name.prefix(2)))
+                try? FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+                try? f.data.write(to: deep.appendingPathComponent(name))
+            }
             rnd = Data((0..<12).map { _ in UInt8.random(in: 0...255) })
         }
 
@@ -116,6 +124,18 @@ struct BackupBuilder {
     }
 
     // MARK: - v0.3.17：Manifest.db（iOS 10+ 恢复的真清单）
+
+    // MARK: - v0.3.19：Manifest.db 的 file 列（NSKeyedArchiver / MBFile）
+
+    /// 一行 file 列的归档数据（真机备份同构：$archiver=NSKeyedArchiver，$version=100000）
+    static func archiveMBFile(relativePath: String, flags: Int, size: Int, mode: Int,
+                              protectionClass: Int, digest: Data?, date: Date = Date()) -> Data {
+        let obj = PallasMBFile(date: date, flags: flags, mode: mode,
+                               protectionClass: protectionClass,
+                               relativePath: relativePath, size: size, digest: digest)
+        return (try? NSKeyedArchiver.archivedData(withRootObject: obj,
+                                                 requiringSecureCoding: false)) ?? Data()
+    }
 
     /// 设备恢复时按顺序要 Status.plist → Manifest.plist → Manifest.db，
     /// 拿到 Manifest.db 才照着它逐条来要数据文件。只给 Manifest.mbdb 会报
@@ -149,25 +169,15 @@ struct BackupBuilder {
         let now = Date()
         var inserted = Set<String>()
 
-        func insert(domain: String, path: String, flags: Int, size: Int, mode: Int) throws {
+        func insert(domain: String, path: String, flags: Int, size: Int,
+                    mode: Int, digest: Data?) throws {
             let key = domain + "|" + path
             if inserted.contains(key) { return }
             inserted.insert(key)
             let fileID = hex(sha1(Data((domain + "-" + path).utf8)))
-            let meta: [String: Any] = [
-                "Birth": now,
-                "Flags": flags,
-                "GroupID": 501,
-                "InodeNumber": 0,
-                "LastModified": now,
-                "LastStatusChange": now,
-                "Mode": mode,
-                "ProtectionClass": 3,
-                "RelativePath": path,
-                "Size": size,
-                "UserID": 501,
-            ]
-            let blob = px(meta)
+            let blob = archiveMBFile(relativePath: path, flags: flags, size: size, mode: mode,
+                                     protectionClass: flags == 1 ? 3 : 0,
+                                     digest: digest, date: now)
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
             sqlite3_bind_text(stmt, 1, fileID, -1, SQLITE_TRANSIENT)
@@ -186,15 +196,20 @@ struct BackupBuilder {
 
         for f in files {
             let mapped = mapDomain(f.domain)
+            // 域根行（relativePath 为空）。缺了它设备落盘时报
+            // rename error: No such file or directory (MBErrorDomain/2)
+            try insert(domain: mapped, path: "", flags: 2, size: 0, mode: 0o40755, digest: nil)
             let parts = f.path.split(separator: "/").map(String.init)
             if parts.count > 1 {
                 for i in 1..<parts.count {
                     try insert(domain: mapped, path: parts[0..<i].joined(separator: "/"),
-                               flags: 2, size: 0, mode: 0o40755)
+                               flags: 2, size: 0, mode: 0o40755, digest: nil)
                 }
             }
-            try insert(domain: mapped, path: f.path, flags: 1,
-                       size: f.data.count, mode: 0o100644)
+            // 文件行必须带 Digest（内容 SHA-1）：少了它设备下完文件算摘要对不上，
+            // 报 Digest didn't match for some files (MBErrorDomain/205)
+            try insert(domain: mapped, path: f.path, flags: 1, size: f.data.count,
+                       mode: 0o100644, digest: sha1(f.data))
         }
     }
 
@@ -241,5 +256,72 @@ struct BackupBuilder {
             "Version": "10.0",
         ]
         return (try? PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)) ?? Data()
+    }
+}
+
+/// 设备端解归档用的 MBFile。类名必须正好是 MBFile：
+/// 设备读到 file 列会按归档里的 "$classname" 去认自己的 MBFile 类，
+/// 名字对不上就静默跳过整行（这也是"恢复成功但没监管"的直接原因之一）。
+@objc(MBFile)
+final class PallasMBFile: NSObject, NSCoding {
+    let birth: Int
+    let flags: Int
+    let groupID: Int
+    let inodeNumber: Int
+    let lastModified: Int
+    let lastStatusChange: Int
+    let mode: Int
+    let protectionClass: Int
+    let relativePath: String
+    let size: Int
+    let userID: Int
+    let digest: Data?
+
+    init(date: Date, flags: Int, mode: Int, protectionClass: Int,
+         relativePath: String, size: Int, digest: Data?) {
+        let ts = Int(date.timeIntervalSince1970)
+        birth = ts
+        self.flags = flags
+        groupID = 501
+        inodeNumber = 0
+        lastModified = ts
+        lastStatusChange = ts
+        self.mode = mode
+        self.protectionClass = protectionClass
+        self.relativePath = relativePath
+        self.size = size
+        userID = 501
+        self.digest = digest
+        super.init()
+    }
+
+    func encode(with coder: NSCoder) {
+        coder.encode(NSNumber(value: birth), forKey: "Birth")
+        if let digest { coder.encode(digest as NSData, forKey: "Digest") }
+        coder.encode(NSNumber(value: flags), forKey: "Flags")
+        coder.encode(NSNumber(value: groupID), forKey: "GroupID")
+        coder.encode(NSNumber(value: inodeNumber), forKey: "InodeNumber")
+        coder.encode(NSNumber(value: lastModified), forKey: "LastModified")
+        coder.encode(NSNumber(value: lastStatusChange), forKey: "LastStatusChange")
+        coder.encode(NSNumber(value: mode), forKey: "Mode")
+        coder.encode(NSNumber(value: protectionClass), forKey: "ProtectionClass")
+        coder.encode(relativePath as NSString, forKey: "RelativePath")
+        coder.encode(NSNumber(value: size), forKey: "Size")
+        coder.encode(NSNumber(value: userID), forKey: "UserID")
+    }
+
+    required init?(coder: NSCoder) {
+        birth = coder.decodeInteger(forKey: "Birth")
+        flags = coder.decodeInteger(forKey: "Flags")
+        groupID = coder.decodeInteger(forKey: "GroupID")
+        inodeNumber = coder.decodeInteger(forKey: "InodeNumber")
+        lastModified = coder.decodeInteger(forKey: "LastModified")
+        lastStatusChange = coder.decodeInteger(forKey: "LastStatusChange")
+        mode = coder.decodeInteger(forKey: "Mode")
+        protectionClass = coder.decodeInteger(forKey: "ProtectionClass")
+        relativePath = (coder.decodeObject(forKey: "RelativePath") as? String) ?? ""
+        size = coder.decodeInteger(forKey: "Size")
+        userID = coder.decodeInteger(forKey: "UserID")
+        digest = coder.decodeObject(forKey: "Digest") as? Data
     }
 }

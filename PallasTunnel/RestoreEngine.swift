@@ -21,16 +21,25 @@ struct RestoreEngine {
 
     static func superviseFiles(org: String = "Pallas") -> [File] {
         [
-            File(domain: "ConfigProfileDomain",
+            // v0.3.19：域名走真实备份里的 SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles，
+            // 键值补齐监督配置的必要字段（ConfigurationSource=2 才被当成"受监督"，
+            // AllowPairing 必须 true，否则设备会把配对记录一并抹掉）。
+            File(domain: "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles",
                  path: "Library/ConfigurationProfiles/CloudConfigurationDetails.plist",
                  data: BackupBuilder.px([
                     "IsSupervised": true,
+                    "IsMandatory": true,
                     "OrganizationName": org,
+                    "OrganizationMagic": "6F1D0A2E-8C3B-4B77-9A51-2E9C4D7B5A10",
+                    "ConfigurationSource": 2,
+                    "ConfigurationWasApplied": true,
                     "CloudConfigurationUIComplete": true,
+                    "PostSetupProfileWasInstalled": true,
+                    "AllowPairing": true,
                     "SkipSetup": PallasConstants.skipSetup,
                  ])),
-            File(domain: "ManagedPreferencesDomain",
-                 path: "mobile/com.apple.purplebuddy.plist",
+            File(domain: "HomeDomain",
+                 path: "Library/Preferences/com.apple.purplebuddy.plist",
                  data: BackupBuilder.px([
                     "SetupDone": true, "SetupFinishedAllSteps": true, "UserChoseLanguage": true,
                  ])),
@@ -62,7 +71,7 @@ struct RestoreEngine {
                     "CloudConfigurationUIComplete": true,
                     "SkipSetup": PallasConstants.skipSetup,
                  ])),
-            File(domain: "ManagedPreferencesDomain", path: "mobile/com.apple.purplebuddy.plist",
+            File(domain: "HomeDomain", path: "Library/Preferences/com.apple.purplebuddy.plist",
                  data: BackupBuilder.px([
                     "SetupDone": true, "SetupFinishedAllSteps": true, "UserChoseLanguage": true,
                  ])),
@@ -84,10 +93,15 @@ struct RestoreEngine {
         // v0.3.7：恢复会话会阻塞几十秒（TLS 握手、端口被拒后换端口重试），
         // 原来是在按钮回调里同步跑 → 主线程卡死、界面无响应（真机 00:27 现象）。
         // 全部挪到后台队列，日志统一回主线程。
-        let lg: Log = { msg, err in DispatchQueue.main.async { log(msg, err) } }
+        // v0.3.19：v0.3.18 的诊断之所以在日志里一行都没有，是因为这里只把消息塞进界面列表、
+        // 从没写进 pallas.log（stdout 已重定向到 Documents/pallas.log）。这里统一 print。
+        let lg: Log = { msg, err in
+            print("[Pallas] \(err ? "ERR" : "OK") \(msg)")
+            DispatchQueue.main.async { log(msg, err) }
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let dir = try BackupBuilder.build(files: files, lockdown: lockdownInfo())
+                let dir = try BackupBuilder.build(files: files, lockdown: lockdownInfo(), udid: udid)
                 lg("备份目录已构造：\(files.count) 个文件 → \(dir.lastPathComponent)", false)
                 for f in files {
                     lg("· \(f.domain) | \(f.path) | \(f.data.count) 字节", false)
@@ -142,6 +156,8 @@ struct RestoreEngine {
         setenv("PALLAS_SVC_IP", wifiIP, 1)
         log("服务端口将走：\(wifiIP.isEmpty ? "(未取到本机 IPv4，回退 127.0.0.1)" : wifiIP)", false)
         let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
+            // v0.3.19：③ 的 C 日志以前同样只进界面，日志文件里查不到，这里补 print
+            print("[Pallas] \(err ? "ERR" : "OK") \(msg)")
             DispatchQueue.main.async { log(msg, err) }
         }
         if rc != 0 {
