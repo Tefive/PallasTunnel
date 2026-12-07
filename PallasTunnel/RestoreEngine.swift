@@ -138,11 +138,15 @@ struct RestoreEngine {
                 for line in BackupBuilder.manifestBlobCheck(dir.appendingPathComponent("Manifest.db")) {
                     lg("归档自查 \(line)", false)
                 }
-                // v0.3.30：单阶段 + 用户域 + 请求重启。
-                // 之前所有组合的实测：系统域+重启 → 设备直接走重启闸口、一个数据文件都不要；
-                // 用户域/系统域+不重启 → 文件全进 /private/var/.backup.i 暂存区，但永不落盘。
-                // 剩下唯一没走过的组合是「用户域 + 重启」，看它会不会在重启前把文件收完。
-                restoreSession(dir: dir, label: label, reboot: true, system: false, log: lg)
+                // v0.3.31：两阶段，但阶段二不再是空清单，而是**原样复用阶段一的这份清单**。
+                // 依据：0.3.29 的"空清单"语义是"恢复 0 个文件"，设备于是清掉暂存区、
+                // 提交一个空结果——这正好解释"预置成功却永远空壳"。
+                // 改成同一份清单后，语义是"恢复这 3 个文件"，而它们已经在暂存区、摘要也匹配；
+                // 如果设备会先看暂存区，就会跳过向主机索取、直接提交并重启——纯手机成立。
+                // 如果它仍向主机索取，说明它压根不看暂存区，这条假设被推翻。
+                restoreSession(dir: dir, label: label, reboot: false, system: false, log: lg)
+                lg("预置完成，开始第二阶段：同一份清单请求重启", false)
+                restoreSession(dir: dir, label: "提交", reboot: true, system: false, log: lg)
                 try? FileManager.default.removeItem(at: dir)
             } catch {
                 lg("构造备份失败：\(error.localizedDescription)", true)
