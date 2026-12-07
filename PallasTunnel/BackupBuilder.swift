@@ -154,8 +154,50 @@ struct BackupBuilder {
         return out
     }
 
-    // MARK: - v0.3.19：Manifest.db 的 file 列（NSKeyedArchiver / MBFile）
+    /// v0.3.23 诊断：文件行的归档结构对不对。
+    /// 设备按真机格式（$objects[1] 的字典里数字内联）解析，解析不了就整行作废。
+    /// 电脑版通过样本的 blob 长度是 528（文件行）/415·422·446（目录行）。
+    static func manifestBlobCheck(_ dbURL: URL) -> [String] {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }
+            return ["打不开 Manifest.db"]
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db,
+            "SELECT relativePath, file FROM Files WHERE flags=1", -1, &stmt, nil) == SQLITE_OK else {
+            return ["查询失败"]
+        }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let path = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+            let n = Int(sqlite3_column_bytes(stmt, 1))
+            guard let raw = sqlite3_column_blob(stmt, 1), n > 0 else {
+                out.append("\(path) → blob 为空"); continue
+            }
+            let data = Data(bytes: raw, count: n)
+            var verdict = "解析失败"
+            if let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+               let top = obj as? [String: Any] {
+                let archiver = top["$archiver"] as? String ?? "无"
+                let objects = top["$objects"] as? [Any] ?? []
+                let meta = objects.count > 1 ? objects[1] as? [String: Any] : nil
+                // 数字内联 = Birth 是普通数字；若变成 keyed-archive 的 UID，设备会认不出
+                let inline = (meta?["Birth"] as? NSNumber) != nil
+                var className = "?"
+                if let last = objects.last as? [String: Any] {
+                    className = last["$classname"] as? String ?? "?"
+                }
+                verdict = "archiver=\(archiver) 对象数=\(objects.count) meta键=\(meta?.count ?? 0) 数字内联=\(inline ? "是" : "否") class=\(className)"
+            }
+            out.append("\(path) → blob \(n) 字节，\(verdict)")
+        }
+        return out
+    }
 
+    // MARK: - v0.3.19：Manifest.db 的 file 列（NSKeyedArchiver / MBFile）
     /// 一行 file 列的归档数据（真机备份同构：$archiver=NSKeyedArchiver，$version=100000）
     static func archiveMBFile(relativePath: String, flags: Int, size: Int, mode: Int,
                               protectionClass: Int, digest: Data?, date: Date = Date()) -> Data {
@@ -214,7 +256,7 @@ struct BackupBuilder {
             if inserted.contains(key) { return }
             inserted.insert(key)
             let fileID = hex(sha1(Data((domain + "-" + path).utf8)))
-            let blob = archiveMBFile(relativePath: path, flags: flags, size: size, mode: mode,
+            let blob = archiveMBFile(relativePath: path, flags: 0, size: size, mode: mode,
                                      protectionClass: flags == 1 ? 3 : 0,
                                      digest: digest, date: now)
             sqlite3_reset(stmt)
@@ -322,7 +364,7 @@ final class PallasMBFile: NSObject, NSCoding {
         birth = ts
         self.flags = flags
         groupID = 501
-        inodeNumber = 0
+        inodeNumber = 147173
         lastModified = ts
         lastStatusChange = ts
         self.mode = mode
@@ -335,18 +377,22 @@ final class PallasMBFile: NSObject, NSCoding {
     }
 
     func encode(with coder: NSCoder) {
-        coder.encode(NSNumber(value: birth), forKey: "Birth")
+        // v0.3.23：这里必须用「基本类型」重载，不能用 encode(NSNumber)。
+        // 用 NSNumber 时归档里每个数字都变成 $objects 里的独立对象引用，
+        // 设备按真机格式（数字内联在 meta 字典里）解析会失败，整张 manifest
+        // 被当成空表 → 一个数据文件都不来要（就是"恢复成功但没监管"）。
+        coder.encode(Int64(birth), forKey: "Birth")
         if let digest { coder.encode(digest as NSData, forKey: "Digest") }
-        coder.encode(NSNumber(value: flags), forKey: "Flags")
-        coder.encode(NSNumber(value: groupID), forKey: "GroupID")
-        coder.encode(NSNumber(value: inodeNumber), forKey: "InodeNumber")
-        coder.encode(NSNumber(value: lastModified), forKey: "LastModified")
-        coder.encode(NSNumber(value: lastStatusChange), forKey: "LastStatusChange")
-        coder.encode(NSNumber(value: mode), forKey: "Mode")
-        coder.encode(NSNumber(value: protectionClass), forKey: "ProtectionClass")
+        coder.encode(Int64(flags), forKey: "Flags")
+        coder.encode(Int64(groupID), forKey: "GroupID")
+        coder.encode(Int64(inodeNumber), forKey: "InodeNumber")
+        coder.encode(Int64(lastModified), forKey: "LastModified")
+        coder.encode(Int64(lastStatusChange), forKey: "LastStatusChange")
+        coder.encode(Int64(mode), forKey: "Mode")
+        coder.encode(Int64(protectionClass), forKey: "ProtectionClass")
         coder.encode(relativePath as NSString, forKey: "RelativePath")
-        coder.encode(NSNumber(value: size), forKey: "Size")
-        coder.encode(NSNumber(value: userID), forKey: "UserID")
+        coder.encode(Int64(size), forKey: "Size")
+        coder.encode(Int64(userID), forKey: "UserID")
     }
 
     required init?(coder: NSCoder) {

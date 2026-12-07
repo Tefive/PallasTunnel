@@ -100,6 +100,10 @@ struct RestoreEngine {
                 for line in BackupBuilder.manifestRowDebug(dir.appendingPathComponent("Manifest.db")) {
                     lg("清单行 \(line)", false)
                 }
+                // v0.3.23：文件行的归档结构（设备解析不了就把整张清单当空的）
+                for line in BackupBuilder.manifestBlobCheck(dir.appendingPathComponent("Manifest.db")) {
+                    lg("归档自查 \(line)", false)
+                }
                 restoreSession(dir: dir, label: label, log: lg)
                 try? FileManager.default.removeItem(at: dir)
             } catch {
