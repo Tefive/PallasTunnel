@@ -378,6 +378,20 @@ static const char *peer_ip(void) {
     return (p && p[0]) ? p : "10.7.0.1";
 }
 
+/* ---- v0.3.10：服务端口只在设备本机回环上监听 ----
+ * 真机 09:18 的证据：同一份配对，lockdown(62078) 经隧道 10.7.0.1 TLS 秒过，
+ * 而 backup2 拿到的 63337/63376/… 经 10.7.0.1 一律「TCP 可连但 TLS 晾 10 秒后被
+ * reset」→ client_new -256。同一个「连上但无回包」的签名还出现在 10.7.0.1:27015。
+ * 结论：隧道地址只映射了 62078，其余端口是空壳；服务必须连回环 127.0.0.1:port。
+ * SideStore/minimuxer 也是这么做的：lockdown 借隧道绕沙盒，服务走回环。 */
+static idevice_t service_dev_for(idevice_t dev, const char *udid, const char *host) {
+    if (!dev) return dev;
+    struct pallas_idevice *d = (struct pallas_idevice *)dev;
+    if (d->conn_type != 2) return dev;      /* 真 usbmuxd 中继：原样用，别动 */
+    idevice_t s = pallas_make_net_device(udid, host);
+    return s ? s : dev;
+}
+
 static int open_device(const char *udid, idevice_t *dev, void **sess) {
     int err = -3;
     *dev = NULL; *sess = NULL;
@@ -473,8 +487,9 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
         return -1;
     }
     logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d）", svc.port, (int)svc.ssl_enabled);
-    int pe = tcp_probe(peer_ip(), svc.port);
-    logmsg(pe == 0 ? 0 : 1, "服务端口自查 %s:%u → %s", peer_ip(), svc.port,
+    /* v0.3.10：自查也换成回环——服务端口不监听在隧道地址上 */
+    int pe = tcp_probe("127.0.0.1", svc.port);
+    logmsg(pe == 0 ? 0 : 1, "服务端口自查 127.0.0.1:%u → %s", svc.port,
            pe == 0 ? "可连" : strerror(pe));
     free(svc.identifier);
     pallas_ld_close(sess); release_dev(dev);
@@ -629,7 +644,10 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
      */
     mobilebackup2_client_t mb2 = NULL;
     int err = -1;
+    /* v0.3.10：前 3 次连回环（服务端口真实监听地址），后 2 次回落到隧道地址，
+     * 万一是别的情况还能留一次旧路径的取证。 */
     for (int att = 0; att < 5 && !mb2; att++) {
+        const char *host = (att < 3) ? "127.0.0.1" : peer_ip();
         pallas_svc_t svc;
         err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
         if (err != 0) {
@@ -637,13 +655,14 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
             usleep(400 * 1000);
             continue;
         }
-        logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d，第 %d 次）",
-               svc.port, (int)svc.ssl_enabled, att + 1);
+        logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d，第 %d 次），服务走 %s",
+               svc.port, (int)svc.ssl_enabled, att + 1, host);
         usleep(120 * 1000);
-        err = mobilebackup2_client_new(dev, &svc, &mb2);
+        idevice_t sdev = service_dev_for(dev, udid, host);
+        err = mobilebackup2_client_new(sdev, &svc, &mb2);
         free(svc.identifier);
         if (err == 0 && mb2) break;
-        logmsg(1, "mobilebackup2_client_new 第 %d 次: %d", att + 1, err);
+        logmsg(1, "mobilebackup2_client_new 第 %d 次: %d（服务地址 %s）", att + 1, err, host);
         mb2 = NULL;
         usleep(500 * 1000);
     }
