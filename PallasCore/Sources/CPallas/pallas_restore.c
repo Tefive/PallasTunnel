@@ -837,7 +837,10 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     plist_dict_set_item(opts, "RestoreSystemFiles", plist_new_bool(1));
     plist_dict_set_item(opts, "RestoreShouldReboot", plist_new_bool(reboot ? 1 : 0));
     plist_dict_set_item(opts, "RestoreDontCopyBackup", plist_new_bool(1));
-    plist_dict_set_item(opts, "RestorePreserveSettings", plist_new_bool(1));
+    /* v0.3.25：这里必须是 0。传 1 时设备走"保留现有设置"分支，清单里的文件一个都不恢复
+       （电脑端实测日志 Starting to restore 0 files），症状就是"恢复成功但设备没变化"。
+       备份里只带监管配置和向导标记两个文件，置 0 也只让这两个落地，不会刷回其它偏好。 */
+    plist_dict_set_item(opts, "RestorePreserveSettings", plist_new_bool(0));
     plist_dict_set_item(opts, "RemoveItemsNotRestored", plist_new_bool(0));
     err = mobilebackup2_send_request(mb2, "Restore", udid, udid, opts);
     plist_free(opts);
