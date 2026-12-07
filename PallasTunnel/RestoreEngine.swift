@@ -1,5 +1,8 @@
 import Foundation
 import PallasCore
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 四步写入清单 + 恢复会话：与电脑版 supervise_files / channel_files / revert_files 一字不差。
 /// 传输层走隧道里的 com.apple.mobilebackup2（等价电脑版 WINidevicebackup2.exe restore --system --skip-apps）。
@@ -103,6 +106,20 @@ struct RestoreEngine {
             DispatchQueue.main.async { log(msg, err) }
         }
         DispatchQueue.global(qos: .userInitiated).async {
+            // v0.3.28：恢复期间必须让本进程在后台活着。设备一进入恢复流程会接管屏幕，
+            // 我们被切到后台几秒就被冻结，socket 停摆，设备等不到响应就把会话中止
+            // （真机 syslog：卡在 Waiting for notification from SpringBoard 之后 9 秒断）
+            var bgTask: UIBackgroundTaskIdentifier = .invalid
+            #if canImport(UIKit)
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "pallas-restore") {
+                // 到期回调：不做处理，交给系统回收
+            }
+            DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = true }
+            defer {
+                DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+                if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
+            }
+            #endif
             do {
                 let dir = try BackupBuilder.build(files: files, lockdown: lockdownInfo(), udid: udid)
                 lg("备份目录已构造：\(files.count) 个文件 → \(dir.lastPathComponent)", false)
@@ -173,11 +190,10 @@ struct RestoreEngine {
         } ?? ""
         setenv("PALLAS_SVC_IP", wifiIP, 1)
         log("服务端口将走：\(wifiIP.isEmpty ? "(未取到本机 IPv4，回退 127.0.0.1)" : wifiIP)", false)
-        // v0.3.26：不再请求设备自动重启。带重启时设备会走系统恢复通道，卡在
-        // "Waiting for notification from SpringBoard that it's ready for a restore"
-        // （真机 syslog 实测）→ 一个数据文件都不来要。改成不请求重启，文件先正常
-        // 传进暂存区，由用户手动重启来提交，这条路上电脑端已实测能传完文件。
-        let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: false) { msg, err in
+        // v0.3.28：恢复时恢复"由设备在完成后自行重启"，因为暂存区里的文件只有走这条
+        // 路径才会在开机时真正落盘（0.3.26 实测：不请求重启时文件传完但重启后不落地、
+        // 向导照样重来）。之前卡住的原因是本 App 被切到后台冻结，现已在上面加后台任务。
+        let rc = PallasBridge.restore(dir: dir, udid: udid, reboot: true) { msg, err in
             // v0.3.19：③ 的 C 日志以前同样只进界面，日志文件里查不到，这里补 print
             print("[Pallas] \(err ? "ERR" : "OK") \(msg)")
             DispatchQueue.main.async { log(msg, err) }
