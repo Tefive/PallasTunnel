@@ -83,15 +83,12 @@ workflows:
           open(p, "w").write(s.replace(old, new, 1))
           print("patched retargetUsbmuxdAddr OK")
           PY
-      - name: 注入配对文件（可选，来自环境变量 PALLAS_PAIRING_B64）
+      - name: 不内置配对文件
         script: |
-          if [ -n "$PALLAS_PAIRING_B64" ]; then
-            printf '%s' "$PALLAS_PAIRING_B64" | base64 -d > PallasTunnel/pallas.mobiledevicepairing
-            ls -l PallasTunnel/pallas.mobiledevicepairing
-            echo "pairing file injected"
-          else
-            echo "PALLAS_PAIRING_B64 未设置：跳过（App 需手动导入配对文件）"
-          fi
+          # v0.3.21：App 不再自带任何配对记录，客户必须自己导入自己的 <bundle>.mobiledevicepairing。
+          # 之前这里会按 PALLAS_PAIRING_B64 把开发者的配对塞进包里，发给别人就变成"用我的身份连他的机"。
+          rm -f PallasTunnel/pallas.mobiledevicepairing
+          echo "配对文件一律由客户在 App 内导入"
       - name: 生成工程
         script: xcodegen generate
       - name: 编译

@@ -23,15 +23,12 @@ struct RestoreEngine {
         [
             // v0.3.20：直接写设备认的那份完整云端配置（2.4KB，含监管证书与 84 项 SkipSetup）。
             // 电脑端实测：自己另造精简 dict 会被系统丢掉，必须用这份。
+            // v0.3.21：不再写 purplebuddy——BackupAgent2 在恢复结束时会自己把它的
+            // SetupState/RestoreState 改成 RestoredFromiTunesBackup，我们写进去的会被覆盖；
+            // 而覆盖客户的偏好文件正是"恢复完权限/设置被打回默认"的来源，所以干脆不碰它。
             File(domain: "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles",
                  path: "Library/ConfigurationProfiles/CloudConfigurationDetails.plist",
                  data: Data(base64Encoded: PallasConstants.superviseCloudConfigB64) ?? Data()),
-            File(domain: "HomeDomain",
-                 path: "Library/Preferences/com.apple.purplebuddy.plist",
-                 data: BackupBuilder.px([
-                    "SetupDone": true, "SetupFinishedAllSteps": true,
-                    "UserChoseLanguage": true, "BuddyDone": true,
-                 ])),
         ]
     }
 
