@@ -1,10 +1,14 @@
 import Foundation
 import CryptoKit
+import SQLite3
 
 /// 部分备份目录构造器：与电脑版 build_partial_backup() 逐字节一致。
 /// 这是"手机冒充电脑"的核心道具——构造一个最小备份目录，
 /// 交给 mobilebackup2 恢复进设备，落点与电脑版完全相同。
 struct BackupBuilder {
+
+    /// SQLite 需要显式声明「用完自己拷一份」
+    private static let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     struct File {
         let domain: String
@@ -90,7 +94,91 @@ struct BackupBuilder {
         try statusPlist.write(to: out.appendingPathComponent("Status.plist"))
         try manifestPlist(lockdown: lockdown, keybag: keybag)
             .write(to: out.appendingPathComponent("Manifest.plist"))
+        try writeManifestDB(files: files, to: out.appendingPathComponent("Manifest.db"))
         return out
+    }
+
+    // MARK: - v0.3.17：Manifest.db（iOS 10+ 恢复的真清单）
+
+    /// 设备恢复时按顺序要 Status.plist → Manifest.plist → Manifest.db，
+    /// 拿到 Manifest.db 才照着它逐条来要数据文件。只给 Manifest.mbdb 会报
+    /// MBErrorDomain/4「No such file or directory ... Manifest.db」。
+    static func writeManifestDB(files: [File], to url: URL) throws {
+        try? FileManager.default.removeItem(at: url)
+        var db: OpaquePointer?
+        guard sqlite3_open(url.path, &db) == SQLITE_OK else {
+            let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            if db != nil { sqlite3_close(db) }
+            throw NSError(domain: "Pallas.ManifestDB", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        defer { sqlite3_close(db) }
+
+        let ddl = "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB);"
+        guard sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "Pallas.ManifestDB", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        var stmt: OpaquePointer?
+        let sql = "INSERT OR REPLACE INTO Files (fileID, domain, relativePath, flags, file) VALUES (?,?,?,?,?)"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "Pallas.ManifestDB", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let now = Date()
+        var inserted = Set<String>()
+
+        func insert(domain: String, path: String, flags: Int, size: Int, mode: Int) throws {
+            let key = domain + "|" + path
+            if inserted.contains(key) { return }
+            inserted.insert(key)
+            let fileID = hex(sha1(Data((domain + "-" + path).utf8)))
+            let meta: [String: Any] = [
+                "Birth": now,
+                "Flags": flags,
+                "GroupID": 501,
+                "InodeNumber": 0,
+                "LastModified": now,
+                "LastStatusChange": now,
+                "Mode": mode,
+                "ProtectionClass": 3,
+                "RelativePath": path,
+                "Size": size,
+                "UserID": 501,
+            ]
+            let blob = px(meta)
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_text(stmt, 1, fileID, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, domain, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, path, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 4, Int32(flags))
+            _ = blob.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 5, raw.baseAddress, Int32(blob.count), SQLITE_TRANSIENT)
+            }
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw NSError(domain: "Pallas.ManifestDB", code: 4,
+                              userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+        }
+
+        for f in files {
+            let mapped = mapDomain(f.domain)
+            let parts = f.path.split(separator: "/").map(String.init)
+            if parts.count > 1 {
+                for i in 1..<parts.count {
+                    try insert(domain: mapped, path: parts[0..<i].joined(separator: "/"),
+                               flags: 2, size: 0, mode: 0o40755)
+                }
+            }
+            try insert(domain: mapped, path: f.path, flags: 1,
+                       size: f.data.count, mode: 0o100644)
+        }
     }
 
     // MARK: - 固定件（与电脑版字节一致）

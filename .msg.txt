@@ -1,0 +1,11 @@
+v0.3.17(38): 生成 Manifest.db（iOS10+ 恢复清单）
+
+v0.3.16 真机：Status.plist、Manifest.plist 都发过去了，设备接着要 Manifest.db，
+我们只有老的 Manifest.mbdb → MBErrorDomain/4 No such file or directory Manifest.db。
+
+本版用 SQLite 现场生成 Manifest.db：
+- Files(fileID, domain, relativePath, flags, file)
+- fileID = sha1(domain + "-" + relativePath)，与备份里数据文件名一致，设备要哪个就发哪个
+- file 列是二进制 plist 的文件元数据（Flags/Mode/Size/ProtectionClass/时间戳/UID/GID）
+- 目录项 flags=2、文件项 flags=1，父目录自动补齐
+- project.yml 增加 libsqlite3.tbd

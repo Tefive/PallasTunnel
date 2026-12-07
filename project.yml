@@ -30,10 +30,12 @@ targets:
         product: Minimuxer
       - package: PallasCore
         product: PallasCore
+      - sdk: libsqlite3.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pallas.tunnel
         INFOPLIST_FILE: PallasTunnel/Info.plist
-        MARKETING_VERSION: "0.3.16"
-        CURRENT_PROJECT_VERSION: "37"
+        MARKETING_VERSION: "0.3.17"
+        CURRENT_PROJECT_VERSION: "38"
         TARGETED_DEVICE_FAMILY: "1,2"
+
