@@ -19,6 +19,7 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <pthread.h>
 
 typedef struct idevice_int *idevice_t;
 typedef struct lockdownd_client_int *lockdownd_client_t;
@@ -45,6 +46,18 @@ int pallas_ld_start_service(void *sess, const char *name, pallas_svc_t *out);
 int pallas_ld_get_string(void *sess, const char *key, char **out);
 void pallas_ld_close(void *sess);
 int pallas_svc_tls_probe(void *device, pallas_svc_t *svc);
+int pallas_svc_proto_probe(void *device, pallas_svc_t *svc, int mode);
+
+/* v0.3.14：心跳。iOS 对「走网络连进来的主机」会定期 Ping，host 不回 Pong 就直接掐线，
+ * 症状正是「服务刚开就被 reset」。—— SideStore 文档里把它叫 InvalidVPN。 */
+int heartbeat_client_new(void *device, void *service, void **client);
+int heartbeat_send(void *client, plist_t plist);
+int heartbeat_receive_with_timeout(void *client, plist_t *plist, uint32_t timeout_ms);
+plist_t plist_new_dict(void);
+plist_t plist_new_string(const char *val);
+plist_t plist_dict_get_item(plist_t dict, const char *key);
+void plist_dict_set_item(plist_t dict, const char *key, plist_t val);
+void plist_get_string_val(plist_t node, char **val);
 
 /* mobilebackup2 */
 int mobilebackup2_client_new(idevice_t device, void *service, mobilebackup2_client_t *client);
@@ -398,6 +411,62 @@ static idevice_t service_dev_for(idevice_t dev, const char *udid, const char *ho
     return s ? s : dev;
 }
 
+/* ---- v0.3.14：心跳 ----
+ * iOS 把「走网络连进来的主机」当 Wi-Fi 同步主机看，会定期发 {Command: Ping}，
+ * 主机得回 {Command: Pong}。不回的话，新开的服务会被当场掐断——
+ * 这正是我们看到的「TLS 握手成功 → 1ms 内 RST」。
+ * 起一个独立线程常驻收包，收到 Ping 就回 Pong。 */
+static void *pallas_hb_loop(void *arg) {
+    void *hb = arg;
+    int pings = 0;
+    for (int i = 0; i < 7200; i++) {
+        plist_t p = NULL;
+        if (heartbeat_receive_with_timeout(hb, &p, 3000) != 0) {
+            logmsg(1, "心跳断了（已回 %d 次 Pong）", pings);
+            break;
+        }
+        char *cmd = NULL;
+        plist_t node = plist_dict_get_item(p, "Command");
+        if (node) plist_get_string_val(node, &cmd);
+        if (cmd && strcmp(cmd, "Ping") == 0) {
+            plist_t r = plist_new_dict();
+            plist_dict_set_item(r, "Command", plist_new_string("Pong"));
+            int e = heartbeat_send(hb, r);
+            plist_free(r);
+            pings++;
+            if (e != 0) logmsg(1, "回 Pong 失败: %d", e);
+            else if (pings <= 3) logmsg(0, "心跳 Ping → Pong（第 %d 次）", pings);
+        } else {
+            logmsg(0, "心跳首包: %s", cmd ? cmd : "(无 Command)");
+        }
+        free(cmd);
+        plist_free(p);
+    }
+    return NULL;
+}
+
+static int pallas_hb_start(idevice_t dev, const char *udid, void *sess) {
+    pallas_svc_t s;
+    if (pallas_ld_start_service(sess, "com.apple.mobile.heartbeat", &s) != 0) {
+        logmsg(1, "心跳服务启动失败（iOS 没给端口）");
+        return -1;
+    }
+    unsigned short port = s.port;
+    idevice_t hd = service_dev_for(dev, udid, peer_ip());
+    void *hb = NULL;
+    int e = heartbeat_client_new(hd, &s, &hb);
+    free(s.identifier);
+    if (e != 0 || !hb) {
+        logmsg(1, "心跳建连失败: %d（端口 %u）", e, port);
+        return -1;
+    }
+    logmsg(0, "心跳已启动：端口 %u，走 %s", port, peer_ip());
+    pthread_t th;
+    if (pthread_create(&th, NULL, pallas_hb_loop, hb) == 0) pthread_detach(th);
+    else logmsg(1, "心跳线程创建失败");
+    return 0;
+}
+
 static int open_device(const char *udid, idevice_t *dev, void **sess) {
     int err = -3;
     *dev = NULL; *sess = NULL;
@@ -493,6 +562,10 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
         return -1;
     }
     logmsg(0, "Started \"com.apple.mobilebackup2\"：端口 %u（SSL=%d）", svc.port, (int)svc.ssl_enabled);
+    /* v0.3.14：先把心跳开起来，再谈服务。
+     * 10.7.0.1 与回环这两条路都是在 TLS 握手成功后 1ms 被 RST，形态完全一致；
+     * iOS 对「走网络连进来的主机」会定期 Ping，不回 Pong 就把新开的服务掐掉。 */
+    pallas_hb_start(dev, udid, sess);
     /* v0.3.11：自查按 ③ 的真实顺序来（本机 Wi-Fi IP → 回环） */
     const char *hosts2[2] = { svc_ip(), "127.0.0.1" };
     for (int i = 0; i < 2; i++) {
@@ -503,36 +576,40 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
     }
     free(svc.identifier);
 
-    /* v0.3.13：真实首包探测（v0.3.12 已证明 127.0.0.1 能连上且 TLS 能过，
-     * 但 backup2 一过握手就被 RST。这里直接问服务要数据：
-     *   afc 能列目录 / instproxy 能列 App → 说明本机自连的服务是真的，
-     *   那 backup2 被拒就是「按服务分级」；三个都拿不到 → 全被拦。
-     * 地址只打 127.0.0.1（loopback 不需要本地网络权限，最干净）。 */
+    /* v0.3.14：心跳开着的情况下，两条路都试——隧道（来源变成 10.7.1.1）优先，回环兜底。 */
     static const char *svc_list[] = {
         "com.apple.afc",
         "com.apple.mobile.installation_proxy",
-        "com.apple.mobilebackup2",
         NULL
     };
+    const char *hosts3[2] = { peer_ip(), "127.0.0.1" };
     for (int si = 0; svc_list[si]; si++) {
-        int is_b2 = (strcmp(svc_list[si], "com.apple.mobilebackup2") == 0);
-        int rounds = is_b2 ? 2 : 1;
-        for (int round = 0; round < rounds; round++) {
+        for (int hi = 0; hi < 2; hi++) {
             pallas_svc_t s2;
             if (pallas_ld_start_service(sess, svc_list[si], &s2) != 0) {
                 logmsg(1, "分级探测 %s 启动失败", svc_list[si]);
                 break;
             }
-            idevice_t sd = service_dev_for(dev, udid, "127.0.0.1");
-            logmsg(0, "分级探测 %s @ 127.0.0.1:%u %s", svc_list[si], s2.port,
-                   is_b2 ? (round == 0 ? "（被动等首包）" : "（主动发版本交换）") : "");
-            int rc = pallas_svc_proto_probe(sd, &s2, round);
-            if (!is_b2) {
-                logmsg(rc == 0 ? 0 : 1, "分级探测 %s → %s", svc_list[si],
-                       rc == 0 ? "拿到数据，服务可用" : "拿不到数据");
-            }
+            idevice_t sd = service_dev_for(dev, udid, hosts3[hi]);
+            int rc = pallas_svc_proto_probe(sd, &s2, 0);
+            logmsg(rc == 0 ? 0 : 1, "分级探测 %s @ %s:%u → %s", svc_list[si], hosts3[hi], s2.port,
+                   rc == 0 ? "拿到数据，服务可用" : "拿不到数据");
             free(s2.identifier);
         }
+    }
+    /* backup2：被动等首包 / 主动发版本交换，各开一次新服务 */
+    for (int round = 0; round < 2; round++) {
+        pallas_svc_t s2;
+        if (pallas_ld_start_service(sess, "com.apple.mobilebackup2", &s2) != 0) {
+            logmsg(1, "分级探测 backup2 启动失败");
+            break;
+        }
+        idevice_t sd = service_dev_for(dev, udid, peer_ip());
+        logmsg(0, "分级探测 backup2 @ %s:%u %s", peer_ip(), s2.port,
+               round == 0 ? "（被动等首包）" : "（主动发版本交换）");
+        int rc = pallas_svc_proto_probe(sd, &s2, round);
+        logmsg(rc == 0 ? 0 : 1, "分级探测 backup2 → %s", rc == 0 ? "收到设备回话" : "没收到");
+        free(s2.identifier);
     }
 
     pallas_ld_close(sess); release_dev(dev);
@@ -687,14 +764,15 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
      */
     mobilebackup2_client_t mb2 = NULL;
     int err = -1;
+    /* v0.3.14：进 ③ 先把心跳开起来（② 那次会话已关，心跳得在本会话里重开） */
+    pallas_hb_start(dev, udid, sess);
     /* v0.3.10：前 3 次连回环（服务端口真实监听地址），后 2 次回落到隧道地址，
      * 万一是别的情况还能留一次旧路径的取证。 */
     for (int att = 0; att < 5 && !mb2; att++) {
-        /* v0.3.13 顺序：回环优先（v0.3.12 实测 127.0.0.1 能连上且 TLS 能过）→ 隧道地址留取证。
-         * 本机 Wi-Fi IPv4 这条路本次真机连不上（errno=1，本地网络权限被拒），先从队列里摘掉。 */
+        /* v0.3.14 顺序：隧道优先（来源地址会变成 10.7.1.1，设备才当它是外来主机）→ 回环兜底 */
         const char *host;
-        if (att < 3) host = "127.0.0.1";
-        else host = peer_ip();
+        if (att < 3) host = peer_ip();
+        else host = "127.0.0.1";
         pallas_svc_t svc;
         err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
         if (err != 0) {
@@ -861,4 +939,5 @@ int pallas_enable_debug(void) {
     idevice_set_debug_level(1);
     return 1;
 }
+
 
