@@ -34,6 +34,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pallas.tunnel
         INFOPLIST_FILE: PallasTunnel/Info.plist
-        MARKETING_VERSION: "0.3.14"
-        CURRENT_PROJECT_VERSION: "35"
+        MARKETING_VERSION: "0.3.15"
+        CURRENT_PROJECT_VERSION: "36"
         TARGETED_DEVICE_FAMILY: "1,2"

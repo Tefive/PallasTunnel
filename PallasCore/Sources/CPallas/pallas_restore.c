@@ -418,26 +418,38 @@ static idevice_t service_dev_for(idevice_t dev, const char *udid, const char *ho
  * 起一个独立线程常驻收包，收到 Ping 就回 Pong。 */
 static void *pallas_hb_loop(void *arg) {
     void *hb = arg;
-    int pings = 0;
-    for (int i = 0; i < 7200; i++) {
+    int pings = 0, fails = 0;
+    for (int i = 0; i < 20000; i++) {
         plist_t p = NULL;
         if (heartbeat_receive_with_timeout(hb, &p, 3000) != 0) {
-            logmsg(1, "心跳断了（已回 %d 次 Pong）", pings);
+            /* 设备平时不发东西，3 秒空转很正常，别当断线；连续失败才收手 */
+            if (++fails < 6) continue;
+            logmsg(1, "心跳断了（已回 %d 次）", pings);
             break;
         }
+        fails = 0;
         char *cmd = NULL;
         plist_t node = plist_dict_get_item(p, "Command");
         if (node) plist_get_string_val(node, &cmd);
-        if (cmd && strcmp(cmd, "Ping") == 0) {
+        /* 设备先喊 Marco，主机必须回 Polo，否则它把会话连同服务一起掐掉；
+         * 之后是周期性的 Ping → Pong。 */
+        const char *reply = NULL;
+        if (cmd && strcmp(cmd, "Marco") == 0) reply = "Polo";
+        else if (cmd && strcmp(cmd, "Ping") == 0) reply = "Pong";
+        if (reply) {
             plist_t r = plist_new_dict();
-            plist_dict_set_item(r, "Command", plist_new_string("Pong"));
+            plist_dict_set_item(r, "Command", plist_new_string(reply));
             int e = heartbeat_send(hb, r);
             plist_free(r);
             pings++;
-            if (e != 0) logmsg(1, "回 Pong 失败: %d", e);
-            else if (pings <= 3) logmsg(0, "心跳 Ping → Pong（第 %d 次）", pings);
+            if (e != 0) logmsg(1, "回 %s 失败: %d", reply, e);
+            else if (pings <= 5) logmsg(0, "心跳 %s → %s（第 %d 次）", cmd, reply, pings);
         } else {
-            logmsg(0, "心跳首包: %s", cmd ? cmd : "(无 Command)");
+            char *v = NULL;
+            plist_t iv = plist_dict_get_item(p, "Interval");
+            if (iv) plist_get_string_val(iv, &v);
+            logmsg(0, "心跳收到未知指令: %s", cmd ? cmd : "(无 Command)");
+            free(v);
         }
         free(cmd);
         plist_free(p);
