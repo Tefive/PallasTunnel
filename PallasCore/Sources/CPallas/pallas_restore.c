@@ -639,6 +639,17 @@ static int send_file(mobilebackup2_client_t mb2, const char *dir, const char *re
     char path[2048];
     snprintf(path, sizeof(path), "%s/%s", dir, rel);
     FILE *f = fopen(path, "rb");
+    /* v0.3.16：设备来要文件时带的是 <UDID>/ 前缀（DLMessageDownloadFiles 实测
+     * "00008101-001630C63628001E/Status.plist"），而备份目录里只有 Status.plist。
+     * 直接按 rel 找会 fopen 失败 → 回 CODE_ERROR_LOCAL → 设备报 MBErrorDomain/204。
+     * 所以找不到时去掉第一段目录名再试一次；发给设备的路径仍用 rel 原样。 */
+    if (!f) {
+        const char *slash = strchr(rel, '/');
+        if (slash && slash[1]) {
+            snprintf(path, sizeof(path), "%s/%s", dir, slash + 1);
+            f = fopen(path, "rb");
+        }
+    }
     if (!f) {
         const char *desc = strerror(errno);
         uint32_t n = (uint32_t)strlen(desc);

@@ -112,15 +112,15 @@ struct BackupBuilder {
     \t<key>BackupState</key>
     \t<string>new</string>
     \t<key>Date</key>
-    \t<date>1970-01-01T00:0:00Z</date>
+    \t<date>2026-01-01T00:00:00Z</date>
     \t<key>IsFullBackup</key>
-    \t<false/>
+    \t<true/>
     \t<key>SnapshotState</key>
     \t<string>finished</string>
     \t<key>UUID</key>
     \t<string>00000000-0000-0000-0000-000000000000</string>
     \t<key>Version</key>
-    \t<string>2.4</string>
+    \t<string>3.3</string>
     </dict>
     </plist>
     """.utf8)
@@ -131,7 +131,9 @@ struct BackupBuilder {
             "BackupKeyBag": bag,
             "Lockdown": lockdown ?? [:],
             "SystemDomainsVersion": "20.0",
-            "Version": "9.1",
+            "IsEncrypted": false,
+            "WasPasscodeSet": false,
+            "Version": "10.0",
         ]
         return (try? PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)) ?? Data()
     }
