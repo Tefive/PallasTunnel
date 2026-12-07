@@ -503,29 +503,34 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx) {
     }
     free(svc.identifier);
 
-    /* v0.3.12：服务分级探测
-     * 目的：判定 iOS 对本机自连是「一律拒绝」还是「按服务分级」。
-     * 若 AFC / installation_proxy 在 127.0.0.1 上能过 TLS、只有 backup2 被拒，
-     * 就说明是服务级准入，手机单机彻底没戏；若三个都被拒，则 SideStore 走的另有门道。 */
-    static const char *matrix[] = {
+    /* v0.3.13：真实首包探测（v0.3.12 已证明 127.0.0.1 能连上且 TLS 能过，
+     * 但 backup2 一过握手就被 RST。这里直接问服务要数据：
+     *   afc 能列目录 / instproxy 能列 App → 说明本机自连的服务是真的，
+     *   那 backup2 被拒就是「按服务分级」；三个都拿不到 → 全被拦。
+     * 地址只打 127.0.0.1（loopback 不需要本地网络权限，最干净）。 */
+    static const char *svc_list[] = {
         "com.apple.afc",
         "com.apple.mobile.installation_proxy",
         "com.apple.mobilebackup2",
         NULL
     };
-    for (int si = 0; matrix[si]; si++) {
-        for (int hi = 0; hi < 2; hi++) {
-            const char *host = (hi == 0) ? "127.0.0.1" : svc_ip();
-            if (!host) continue;
+    for (int si = 0; svc_list[si]; si++) {
+        int is_b2 = (strcmp(svc_list[si], "com.apple.mobilebackup2") == 0);
+        int rounds = is_b2 ? 2 : 1;
+        for (int round = 0; round < rounds; round++) {
             pallas_svc_t s2;
-            if (pallas_ld_start_service(sess, matrix[si], &s2) != 0) {
-                logmsg(1, "分级探测 %s 启动失败", matrix[si]);
-                continue;
+            if (pallas_ld_start_service(sess, svc_list[si], &s2) != 0) {
+                logmsg(1, "分级探测 %s 启动失败", svc_list[si]);
+                break;
             }
-            idevice_t sd = service_dev_for(dev, udid, host);
-            int rc = pallas_svc_tls_probe(sd, &s2);
-            logmsg(rc == 0 ? 0 : 1, "分级探测 %s @ %s:%u → %s",
-                   matrix[si], host, s2.port, rc == 0 ? "TLS 通（可达）" : "被拒");
+            idevice_t sd = service_dev_for(dev, udid, "127.0.0.1");
+            logmsg(0, "分级探测 %s @ 127.0.0.1:%u %s", svc_list[si], s2.port,
+                   is_b2 ? (round == 0 ? "（被动等首包）" : "（主动发版本交换）") : "");
+            int rc = pallas_svc_proto_probe(sd, &s2, round);
+            if (!is_b2) {
+                logmsg(rc == 0 ? 0 : 1, "分级探测 %s → %s", svc_list[si],
+                       rc == 0 ? "拿到数据，服务可用" : "拿不到数据");
+            }
             free(s2.identifier);
         }
     }
@@ -685,10 +690,10 @@ int pallas_restore(const char *backup_dir, const char *udid, int reboot, pallas_
     /* v0.3.10：前 3 次连回环（服务端口真实监听地址），后 2 次回落到隧道地址，
      * 万一是别的情况还能留一次旧路径的取证。 */
     for (int att = 0; att < 5 && !mb2; att++) {
-        /* v0.3.11 顺序：本机 Wi-Fi IPv4（实测电脑侧可通）→ 回环 → 隧道，各留取证 */
+        /* v0.3.13 顺序：回环优先（v0.3.12 实测 127.0.0.1 能连上且 TLS 能过）→ 隧道地址留取证。
+         * 本机 Wi-Fi IPv4 这条路本次真机连不上（errno=1，本地网络权限被拒），先从队列里摘掉。 */
         const char *host;
-        if (att < 2 && svc_ip()) host = svc_ip();
-        else if (att < 3) host = "127.0.0.1";
+        if (att < 3) host = "127.0.0.1";
         else host = peer_ip();
         pallas_svc_t svc;
         err = pallas_ld_start_service(sess, "com.apple.mobilebackup2", &svc);
@@ -856,3 +861,4 @@ int pallas_enable_debug(void) {
     idevice_set_debug_level(1);
     return 1;
 }
+

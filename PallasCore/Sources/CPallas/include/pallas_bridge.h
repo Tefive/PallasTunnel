@@ -27,6 +27,9 @@ int pallas_probe(const char *udid, pallas_log_cb cb, void *ctx);
 /// 用来判定「本机自连一律被拒」vs「按服务分级」。不释放客户端（半初始化 free 会 abort）。
 int pallas_svc_tls_probe(void *device, pallas_svc_t *svc);
 
+/// v0.3.13：真实首包探测——真的向服务要数据。mode：backup2 用 0=被动等首包，1=主动发版本交换。
+int pallas_svc_proto_probe(void *device, pallas_svc_t *svc, int mode);
+
 /// 取 lockdown 值（malloc 字符串，调用方 free）。返回 0 成功。
 int pallas_lockdown_value(const char *udid, const char *key, char **out);
 

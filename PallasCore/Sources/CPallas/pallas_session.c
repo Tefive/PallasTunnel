@@ -203,3 +203,68 @@ int pallas_svc_tls_probe(void *device, pallas_svc_t *svc) {
     return 0;
 }
 
+/* v0.3.13：真实首包探测
+ * 上一版证明「连得上、TLS 也能过」，但 backup2 一过握手就被 RST。
+ * 这里直接问三个服务要真实数据，看是「本机自连只放行部分服务」还是「backup2 另有要求」：
+ *   afc        → 读根目录，能拿到条目说明服务真的在工作
+ *   instproxy  → browse 已装 App
+ *   backup2    → mode 0 被动等首包；mode 1 主动先发版本交换再读
+ * 同样不调用任何 free：半初始化即释放会 abort。 */
+typedef struct pallas_idevice *pallas_idevice_ref;
+int afc_client_new(pallas_idevice_ref device, void *service, void **client);
+int afc_read_directory(void *client, const char *path, char ***dirlist);
+int instproxy_client_new(pallas_idevice_ref device, void *service, void **client);
+int instproxy_browse(void *client, plist_t client_options, plist_t *result);
+plist_t plist_new_array(void);
+void plist_array_append_item(plist_t array, plist_t item);
+plist_t plist_new_uint(uint64_t val);
+
+int pallas_svc_proto_probe(void *device, pallas_svc_t *svc, int mode) {
+    pallas_idevice_ref dev = (pallas_idevice_ref)device;
+    if (!dev || !svc) return -1;
+    const char *id = svc->identifier ? svc->identifier : "";
+
+    if (strstr(id, "com.apple.afc") == id) {
+        void *afc = NULL;
+        int err = afc_client_new(dev, svc, &afc);
+        if (err != 0 || !afc) { ldlog("AFC 建连失败: %d", err); return -2; }
+        char **list = NULL;
+        err = afc_read_directory(afc, "/", &list);
+        int n = 0;
+        if (list) { while (list[n]) n++; }
+        ldlog("AFC 读根目录 -> err=%d 条目=%d %s", err, n,
+              (err == 0 && n > 0) ? "（服务真的在工作）" : "（没拿到数据）");
+        return err;
+    }
+
+    if (strstr(id, "installation_proxy")) {
+        void *ipc = NULL;
+        int err = instproxy_client_new(dev, svc, &ipc);
+        if (err != 0 || !ipc) { ldlog("instproxy 建连失败: %d", err); return -2; }
+        plist_t res = NULL;
+        err = instproxy_browse(ipc, NULL, &res);
+        ldlog("instproxy browse -> err=%d %s", err, res ? "（有返回）" : "（无返回）");
+        if (res) plist_free(res);
+        return err;
+    }
+
+    /* backup2 */
+    void *plsc = NULL;
+    int err = property_list_service_client_new(dev, svc, &plsc);
+    if (err != 0 || !plsc) { ldlog("backup2 建连/TLS 失败: %d", err); return -2; }
+    if (mode == 1) {
+        plist_t arr = plist_new_array();
+        plist_array_append_item(arr, plist_new_string("DLMessageVersionExchange"));
+        plist_array_append_item(arr, plist_new_uint(400));
+        plist_array_append_item(arr, plist_new_uint(0));
+        int serr = property_list_service_send_xml_plist(plsc, arr);
+        plist_free(arr);
+        ldlog("backup2 已主动发版本交换: err=%d", serr);
+    }
+    plist_t in = NULL;
+    err = property_list_service_receive_plist(plsc, &in);
+    if (in) plist_free(in);
+    ldlog("backup2 读首包 -> %d %s", err, err == 0 ? "（收到设备回话）" : "（没收到，连接被重置）");
+    return err;
+}
+
